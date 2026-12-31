@@ -1,0 +1,22 @@
+# Build output
+_build_release/
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.o
+
+# Vendor runtime libraries and binaries
+Libs/
+
+# Personal certs / keys
+*.cert
+*.pem
+*.key
+*.pfx
+*.p12
+
+# OS noise
+Thumbs.db
+desktop.ini

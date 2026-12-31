@@ -1,0 +1,13 @@
+diff --git a/Logger/Logger.cpp b/Logger/Logger.cpp
+index 2ae73e6..750677d 100644
+--- a/Logger/Logger.cpp
++++ b/Logger/Logger.cpp
+@@ -88,7 +88,7 @@ private:
+         string FileName;
+         Logger::Level HandleLevel;
+         ostream* OutStream;
+-        bool operator ==(const LogHandle &logHandle){
++        bool operator ==(const LogHandle &logHandle) const {
+             return this->FileName == logHandle.FileName && this->HandleLevel == logHandle.HandleLevel
+                     && this->OutStream == logHandle.OutStream;
+         }

@@ -1,0 +1,2715 @@
+diff --git a/Conn/BromSocIdHook.cpp b/Conn/BromSocIdHook.cpp
+new file mode 100644
+index 0000000..ff73426
+--- /dev/null
++++ b/Conn/BromSocIdHook.cpp
+@@ -0,0 +1,1048 @@
++#include "BromSocIdHook.h"
++
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#include <tlhelp32.h>
++#include <intrin.h>
++#include <psapi.h>
++#pragma comment(lib, "psapi.lib")
++
++#include <algorithm>
++#include <cstring>
++#include <mutex>
++#include <vector>
++
++#include <QCoreApplication>
++#include <QCryptographicHash>
++#include <QDir>
++#include <QFile>
++#include <QFileInfo>
++#include <QStringList>
++#include <QStringLiteral>
++
++#include "SocIdCertBuilder.h"
++#include "SocIdTargetMinter.h"
++#include "../Logger/Log.h"
++
++namespace {
++
++// flash.dll transport wrappers (sha256 e9dd9e...):
++//   0x1004b870  int __thiscall read (this, void *buf, int len, int timeout)
++//   0x1004ba70  int __thiscall write(this, const void *buf, int len, int timeout)
++// Each starts with 55 8B EC 6A FF (push ebp; mov ebp,esp; push -1), exactly
++// five bytes with no relative instructions, so a 5-byte JMP detour is safe.
++const DWORD kFlashReadWrapperRva = 0x0004b870;
++const DWORD kFlashWriteWrapperRva = 0x0004ba70;
++
++const quint32 kEfuse60Addr = 0x11C10060u;
++const quint32 kEfuse120Addr = 0x11C10120u;
++const quint32 kEfuse130Addr = 0x11C10130u;
++const quint32 kEfuse10810Addr = 0x11C10810u;
++
++using ReadWrapperFn = int (__fastcall *)(void *self, void *dummy,
++                                         unsigned char *buf, int len, int timeout);
++using WriteWrapperFn = int (__fastcall *)(void *self, void *dummy,
++                                          const unsigned char *buf, int len, int timeout);
++
++struct ModulePatch {
++    HMODULE module;
++    quintptr base;
++    quintptr end;
++    ReadWrapperFn original_read;
++    WriteWrapperFn original_write;
++};
++
++enum class CaptureState {
++    Idle,
++    WaitHwEcho,
++    WaitHwCode,
++    WaitHwStatus,
++    WaitEcho,
++    WaitLength,
++    WaitSocId,
++    WaitE7Status,
++    FollowupPending,
++    Processing,
++    Done,
++    Failed,
++    Blocked
++};
++
++bool g_hooksInstalled = false;
++std::vector<ModulePatch> g_patches;
++
++std::mutex g_mutex;
++CaptureState g_state = CaptureState::Idle;
++void *g_deviceContext = nullptr;
++QByteArray g_accum;
++QString g_outCertPath;
++bool g_captured = false;
++bool g_patchFailed = false;
++bool g_blockE0 = false;
++bool g_e0Intercepted = false;
++QString g_lastError;
++int g_debugWrites = 0;
++int g_debugReads = 0;
++int g_hwcode = -1;
++bool g_hwcodeValid = false;
++QByteArray g_pendingSocId;
++int g_lastTimeout = 2000;
++
++QByteArray be32Bytes(quint32 value)
++{
++    QByteArray out(4, '\0');
++    out[0] = static_cast<char>((value >> 24) & 0xFF);
++    out[1] = static_cast<char>((value >> 16) & 0xFF);
++    out[2] = static_cast<char>((value >> 8) & 0xFF);
++    out[3] = static_cast<char>(value & 0xFF);
++    return out;
++}
++
++quint32 readBe32(const QByteArray &data, int offset = 0)
++{
++    return (static_cast<quint32>(static_cast<quint8>(data.at(offset))) << 24) |
++            (static_cast<quint32>(static_cast<quint8>(data.at(offset + 1))) << 16) |
++            (static_cast<quint32>(static_cast<quint8>(data.at(offset + 2))) << 8) |
++            static_cast<quint32>(static_cast<quint8>(data.at(offset + 3)));
++}
++
++quint16 readBe16(const QByteArray &data, int offset = 0)
++{
++    return static_cast<quint16>(
++            (static_cast<quint16>(static_cast<quint8>(data.at(offset))) << 8) |
++            static_cast<quint16>(static_cast<quint8>(data.at(offset + 1))));
++}
++
++QByteArray hexPreview(const QByteArray &data, int max_bytes = 8)
++{
++    return data.left(max_bytes).toHex();
++}
++
++void resetCaptureLocked()
++{
++    g_state = CaptureState::Idle;
++    g_deviceContext = nullptr;
++    g_accum.clear();
++    g_pendingSocId.clear();
++}
++
++void failCaptureLocked(const QString &reason)
++{
++    g_state = CaptureState::Failed;
++    g_patchFailed = true;
++    g_blockE0 = true;
++    g_captured = false;
++    g_lastError = QStringLiteral(
++            "SPFlash cannot mint a target-specific cert package for this device: %1. "
++            "No 0xE0 was sent. Supply a cert manually in Security Mode > "
++            "Certification File.").arg(reason);
++    LOGE("automatic SoC-ID capture failed: %s", qPrintable(g_lastError));
++}
++
++void blockAutomaticallyLocked(const QString &message)
++{
++    g_blockE0 = true;
++    g_patchFailed = true;
++    g_lastError = message;
++    g_captured = false;
++    g_state = CaptureState::Blocked;
++    LOGE("automatic SoC-ID cert blocked: %s", qPrintable(message));
++}
++
++void consumeReadLocked(void *context, const unsigned char *buffer, int bytesRead)
++{
++    if (g_state == CaptureState::Idle || g_state == CaptureState::Done ||
++            g_state == CaptureState::Failed || g_state == CaptureState::Blocked ||
++            g_state == CaptureState::Processing || context != g_deviceContext ||
++            !buffer || bytesRead <= 0) {
++        return;
++    }
++
++    g_accum.append(reinterpret_cast<const char *>(buffer), bytesRead);
++
++    if (g_state == CaptureState::WaitHwEcho) {
++        if (g_accum.isEmpty()) {
++            return;
++        }
++        const quint8 echo = static_cast<quint8>(g_accum.at(0));
++        g_accum.remove(0, 1);
++        if (echo == 0xFD) {
++            g_state = CaptureState::WaitHwCode;
++        } else {
++            resetCaptureLocked();
++            return;
++        }
++    }
++
++    if (g_state == CaptureState::WaitHwCode) {
++        if (g_accum.size() < 2) {
++            return;
++        }
++        g_hwcode = static_cast<int>(readBe16(g_accum, 0));
++        g_accum.remove(0, 2);
++        g_state = CaptureState::WaitHwStatus;
++    }
++
++    if (g_state == CaptureState::WaitHwStatus) {
++        if (g_accum.size() < 2) {
++            return;
++        }
++        const quint16 status = readBe16(g_accum, 0);
++        g_accum.clear();
++        if (status <= 0xFF) {
++            g_hwcodeValid = true;
++            LOGI("automatic SoC-ID hook captured live 0xFD hwcode=0x%04x status=0x%04x",
++                 static_cast<unsigned int>(g_hwcode), static_cast<unsigned int>(status));
++        } else {
++            g_hwcodeValid = false;
++            LOGE("automatic SoC-ID hook saw 0xFD hwcode status=0x%04x",
++                 static_cast<unsigned int>(status));
++        }
++        resetCaptureLocked();
++        return;
++    }
++
++    if (g_state == CaptureState::WaitEcho) {
++        if (g_accum.isEmpty()) {
++            return;
++        }
++        const char echo = g_accum.at(0);
++        g_accum.remove(0, 1);
++        if (static_cast<quint8>(echo) == 0xE7) {
++            g_state = CaptureState::WaitLength;
++        } else {
++            resetCaptureLocked();
++            return;
++        }
++    }
++
++    if (g_state == CaptureState::WaitLength) {
++        if (g_accum.size() < 4) {
++            return;
++        }
++        const quint32 length = readBe32(g_accum, 0);
++        g_accum.remove(0, 4);
++        if (length == 0x20) {
++            g_state = CaptureState::WaitSocId;
++        } else {
++            resetCaptureLocked();
++            return;
++        }
++    }
++
++    if (g_state == CaptureState::WaitSocId) {
++        if (g_accum.size() < 0x20) {
++            return;
++        }
++        g_pendingSocId = g_accum.left(0x20);
++        g_accum.clear();
++        g_state = CaptureState::WaitE7Status;
++    }
++
++    if (g_state == CaptureState::WaitE7Status) {
++        if (g_accum.size() < 2) {
++            return;
++        }
++        const quint16 status = readBe16(g_accum, 0);
++        g_accum.clear();
++        if (status <= 0xFF) {
++            g_state = CaptureState::FollowupPending;
++        } else {
++            failCaptureLocked(QStringLiteral("live 0xE7 SOC_ID status 0x%1 rejected")
++                              .arg(status, 4, 16, QLatin1Char('0')));
++        }
++    }
++}
++
++bool rawWriteAll(ModulePatch *patch, void *context, const QByteArray &data,
++                 int timeout, QString *error)
++{
++    int offset = 0;
++    while (offset < data.size()) {
++        const int written = patch->original_write(
++                context, nullptr,
++                reinterpret_cast<const unsigned char *>(data.constData() + offset),
++                data.size() - offset, timeout);
++        if (written <= 0) {
++            *error = QStringLiteral("transport write returned %1 at offset %2/%3")
++                    .arg(written).arg(offset).arg(data.size());
++            return false;
++        }
++        offset += written;
++    }
++    return true;
++}
++
++bool rawReadExact(ModulePatch *patch, void *context, int length,
++                  QByteArray *out, int timeout, QString *error)
++{
++    QByteArray result;
++    while (result.size() < length) {
++        unsigned char buffer[64];
++        const int want = qMin(length - result.size(), static_cast<int>(sizeof(buffer)));
++        const int got = patch->original_read(context, nullptr, buffer, want, timeout);
++        if (got <= 0) {
++            *error = QStringLiteral("transport read returned %1 at %2/%3 bytes")
++                    .arg(got).arg(result.size()).arg(length);
++            return false;
++        }
++        result.append(reinterpret_cast<const char *>(buffer), got);
++    }
++    *out = result;
++    return true;
++}
++
++bool injectedD1Read32(ModulePatch *patch, void *context, quint32 address,
++                      quint32 *value, int timeout, QString *error)
++{
++    QString stage;
++    QByteArray received;
++    const QByteArray command(1, static_cast<char>(0xD1));
++    stage = QStringLiteral("command 0xD1 echo");
++    if (!rawWriteAll(patch, context, command, timeout, error) ||
++            !rawReadExact(patch, context, 1, &received, timeout, error) ||
++            received != command) {
++        if (error->isEmpty()) {
++            *error = QStringLiteral("%1 echo mismatch: %2")
++                    .arg(stage, QString::fromLatin1(hexPreview(received)));
++        }
++        return false;
++    }
++
++    stage = QStringLiteral("address echo");
++    const QByteArray addrBytes = be32Bytes(address);
++    if (!rawWriteAll(patch, context, addrBytes, timeout, error) ||
++            !rawReadExact(patch, context, 4, &received, timeout, error) ||
++            received != addrBytes) {
++        if (error->isEmpty()) {
++            *error = QStringLiteral("%1 mismatch at 0x%2: %3")
++                    .arg(stage).arg(address, 8, 16, QLatin1Char('0'))
++                    .arg(QString::fromLatin1(hexPreview(received)));
++        }
++        return false;
++    }
++
++    stage = QStringLiteral("count echo");
++    const QByteArray countBytes = be32Bytes(1);
++    if (!rawWriteAll(patch, context, countBytes, timeout, error) ||
++            !rawReadExact(patch, context, 4, &received, timeout, error) ||
++            received != countBytes) {
++        if (error->isEmpty()) {
++            *error = QStringLiteral("%1 mismatch at 0x%2: %3")
++                    .arg(stage).arg(address, 8, 16, QLatin1Char('0'))
++                    .arg(QString::fromLatin1(hexPreview(received)));
++        }
++        return false;
++    }
++
++    stage = QStringLiteral("status1");
++    if (!rawReadExact(patch, context, 2, &received, timeout, error)) {
++        *error = QStringLiteral("%1 read failed at 0x%2: %3")
++                .arg(stage).arg(address, 8, 16, QLatin1Char('0')).arg(*error);
++        return false;
++    }
++    const quint16 status1 = readBe16(received, 0);
++    if (status1 > 0xFF) {
++        *error = QStringLiteral("0xD1 status1=0x%1 at 0x%2")
++                .arg(status1, 4, 16, QLatin1Char('0'))
++                .arg(address, 8, 16, QLatin1Char('0'));
++        return false;
++    }
++
++    stage = QStringLiteral("data");
++    if (!rawReadExact(patch, context, 4, &received, timeout, error)) {
++        *error = QStringLiteral("%1 read failed at 0x%2: %3")
++                .arg(stage).arg(address, 8, 16, QLatin1Char('0')).arg(*error);
++        return false;
++    }
++    const quint32 sample = readBe32(received, 0);
++
++    stage = QStringLiteral("status2");
++    if (!rawReadExact(patch, context, 2, &received, timeout, error)) {
++        *error = QStringLiteral("%1 read failed at 0x%2: %3")
++                .arg(stage).arg(address, 8, 16, QLatin1Char('0')).arg(*error);
++        return false;
++    }
++    const quint16 status2 = readBe16(received, 0);
++    if (status2 > 0xFF) {
++        *error = QStringLiteral("0xD1 status2=0x%1 at 0x%2")
++                .arg(status2, 4, 16, QLatin1Char('0'))
++                .arg(address, 8, 16, QLatin1Char('0'));
++        return false;
++    }
++
++    *value = sample;
++    return true;
++}
++
++bool readEfuses(ModulePatch *patch, void *context, int timeout,
++                quint32 *v60, quint32 *v120, quint32 *v130, quint32 *v10810,
++                QString *error)
++{
++    if (!injectedD1Read32(patch, context, kEfuse60Addr, v60, timeout, error)) {
++        *error = QStringLiteral("EFUSE_60 @0x11c10060: %1").arg(*error);
++        return false;
++    }
++    if (!injectedD1Read32(patch, context, kEfuse120Addr, v120, timeout, error)) {
++        *error = QStringLiteral("EFUSE_120 @0x11c10120: %1").arg(*error);
++        return false;
++    }
++    if (!injectedD1Read32(patch, context, kEfuse130Addr, v130, timeout, error)) {
++        *error = QStringLiteral("EFUSE_130 @0x11c10130: %1").arg(*error);
++        return false;
++    }
++    if (!injectedD1Read32(patch, context, kEfuse10810Addr, v10810, timeout, error)) {
++        *error = QStringLiteral("EFUSE_10810 @0x11c10810: %1").arg(*error);
++        return false;
++    }
++    return true;
++}
++
++QString explicitBootromPath()
++{
++    const QByteArray env_path = qgetenv("SPFLASH_BOOTROM_PATH");
++    if (env_path.isEmpty()) {
++        return QString();
++    }
++    const QString path = QDir::cleanPath(QString::fromLocal8Bit(env_path));
++    return QFileInfo(path).isFile() ? path : QString();
++}
++
++QString findLocalBootrom(int hwcode, bool hwcode_valid)
++{
++    const QString env_path = explicitBootromPath();
++    if (!env_path.isEmpty()) {
++        return env_path;
++    }
++
++    QStringList names;
++    if (hwcode_valid && hwcode >= 0) {
++        const QString hex = QStringLiteral("%1").arg(hwcode, 4, 16, QLatin1Char('0'));
++        names << QStringLiteral("bootrom_%1.bin").arg(hex)
++              << QStringLiteral("bootrom_%1.img").arg(hex)
++              << QStringLiteral("bootrom_0x%1.bin").arg(hex)
++              << QStringLiteral("bootrom_0x%1.img").arg(hex);
++    }
++    names << QStringLiteral("bootrom.bin")
++          << QStringLiteral("bootrom.img")
++          << QStringLiteral("BootROM.bin")
++          << QStringLiteral("BOOTROM.bin");
++
++    const QString app_dir = QCoreApplication::applicationDirPath();
++    const QStringList dirs {
++        app_dir,
++        QDir(app_dir).filePath(QStringLiteral("Libs")),
++        QDir::currentPath(),
++        QDir(QDir::currentPath()).filePath(QStringLiteral("Libs")),
++        QDir::cleanPath(app_dir + QStringLiteral("/../../Libs")),
++    };
++    for (const QString &dir : dirs) {
++        for (const QString &name : names) {
++            const QString path = QDir(dir).filePath(name);
++            if (QFileInfo(path).isFile()) {
++                return QDir::cleanPath(path);
++            }
++        }
++    }
++    return QString();
++}
++
++void performE7Followup(ModulePatch *patch, void *context, const QByteArray &soc_id)
++{
++    int timeout = 2000;
++    int hwcode = -1;
++    bool hwcode_valid = false;
++    {
++        std::lock_guard<std::mutex> lock(g_mutex);
++        timeout = g_lastTimeout > 0 ? g_lastTimeout : 2000;
++        hwcode = g_hwcode;
++        hwcode_valid = g_hwcodeValid;
++    }
++
++    LOGI("automatic SoC-ID followup: injecting read-only 0xD1 eFuse reads after 0xE7 status "
++         "(timeout=%d)", timeout);
++
++    quint32 efuse60 = 0;
++    quint32 efuse120 = 0;
++    quint32 efuse130 = 0;
++    quint32 efuse10810 = 0;
++    QString error;
++    if (!readEfuses(patch, context, timeout, &efuse60, &efuse120, &efuse130,
++                    &efuse10810, &error)) {
++        const QString message = QStringLiteral(
++                "SPFlash cannot mint a target-specific cert package for this device: "
++                "live read-only 0xD1 eFuse read failed (%1). No 0xE0 was sent. "
++                "Supply a cert manually in Security Mode > Certification File.")
++                .arg(error);
++        std::lock_guard<std::mutex> lock(g_mutex);
++        blockAutomaticallyLocked(message);
++        return;
++    }
++    LOGI("live BROM eFuse reads: EFUSE_60=0x%08x EFUSE_120=0x%08x "
++         "EFUSE_130=0x%08x EFUSE_10810=0x%08x",
++         static_cast<unsigned int>(efuse60), static_cast<unsigned int>(efuse120),
++         static_cast<unsigned int>(efuse130), static_cast<unsigned int>(efuse10810));
++
++    QStringList precondition_errors;
++    if (efuse60 & (1u << 17)) {
++        precondition_errors << QStringLiteral("EFUSE_60 bit17 != 0");
++    }
++    if (efuse60 & (1u << 15)) {
++        precondition_errors << QStringLiteral("EFUSE_60 bit15 != 0");
++    }
++    if (efuse130 & 3u) {
++        precondition_errors << QStringLiteral("EFUSE_130 low2 != 0 (slot A0 precondition)");
++    }
++    if (efuse130 & (1u << 4)) {
++        precondition_errors << QStringLiteral("EFUSE_130 bit4 != 0");
++    }
++    if (!precondition_errors.isEmpty()) {
++        const QString message = QStringLiteral(
++                "SPFlash cannot mint a target-specific cert package for this device: "
++                "eFuse precondition failure (%1). No 0xE0 was sent. "
++                "Supply a cert manually in Security Mode > Certification File.")
++                .arg(precondition_errors.join(QStringLiteral("; ")));
++        std::lock_guard<std::mutex> lock(g_mutex);
++        blockAutomaticallyLocked(message);
++        return;
++    }
++
++    bool use_ver2 = false;
++    if (efuse10810 == 1u) {
++        use_ver2 = false;
++    } else if (efuse10810 == 0xFFFFFFFFu) {
++        use_ver2 = true;
++    } else {
++        const QString message = QStringLiteral(
++                "SPFlash cannot mint a target-specific cert package for this device: "
++                "EFUSE_10810=0x%1 is neither 1 (final) nor 0xffffffff (ver2). "
++                "No 0xE0 was sent. Supply a cert manually in Security Mode > Certification File.")
++                .arg(efuse10810, 8, 16, QLatin1Char('0'));
++        std::lock_guard<std::mutex> lock(g_mutex);
++        blockAutomaticallyLocked(message);
++        return;
++    }
++    const QString profile = use_ver2 ? QStringLiteral("ver2") : QStringLiteral("final");
++    LOGI("eFuse profile decision: EFUSE_10810=0x%08x -> profile=%s",
++         static_cast<unsigned int>(efuse10810), qPrintable(profile));
++
++    const QString template_path = SocIdCertBuilder::findDefaultTemplate(use_ver2, &error);
++    if (template_path.isEmpty()) {
++        const QString message = QStringLiteral(
++                "SPFlash cannot mint a target-specific cert package for this device: %1. "
++                "No 0xE0 was sent. Supply a cert manually in Security Mode > Certification File.")
++                .arg(error);
++        std::lock_guard<std::mutex> lock(g_mutex);
++        blockAutomaticallyLocked(message);
++        return;
++    }
++    QFile template_file(template_path);
++    if (!template_file.open(QIODevice::ReadOnly)) {
++        const QString message = QStringLiteral(
++                "SPFlash cannot mint a target-specific cert package for this device: "
++                "cannot open cert template '%1': %2. No 0xE0 was sent. "
++                "Supply a cert manually in Security Mode > Certification File.")
++                .arg(template_path, template_file.errorString());
++        std::lock_guard<std::mutex> lock(g_mutex);
++        blockAutomaticallyLocked(message);
++        return;
++    }
++    const QByteArray template_blob = template_file.readAll();
++    template_file.close();
++    if (!SocIdCertBuilder::validateTemplateProfile(template_blob, use_ver2, &error)) {
++        const QString message = QStringLiteral(
++                "SPFlash cannot mint a target-specific cert package for this device: %1. "
++                "No 0xE0 was sent. Supply a cert manually in Security Mode > Certification File.")
++                .arg(error);
++        std::lock_guard<std::mutex> lock(g_mutex);
++        blockAutomaticallyLocked(message);
++        return;
++    }
++
++    QString target_name;
++    bool live_verified = false;
++    const bool known_supported = hwcode_valid &&
++            SocIdTargetMinter::isKnownSupportedHwcode(
++                static_cast<quint16>(hwcode), &target_name, &live_verified);
++    const QString explicit_bootrom = explicitBootromPath();
++    const QString local_bootrom = !explicit_bootrom.isEmpty()
++            ? explicit_bootrom
++            : (!known_supported ? findLocalBootrom(hwcode, hwcode_valid) : QString());
++
++    QByteArray target_slot;
++    QString target_source;
++    if (!local_bootrom.isEmpty()) {
++        QFile bootrom_file(local_bootrom);
++        if (!bootrom_file.open(QIODevice::ReadOnly)) {
++            const QString message = QStringLiteral(
++                    "SPFlash cannot mint a target-specific cert package for this device: "
++                    "cannot open local target BootROM '%1': %2. No 0xE0 was sent. "
++                    "Supply a cert manually in Security Mode > Certification File.")
++                    .arg(local_bootrom, bootrom_file.errorString());
++            std::lock_guard<std::mutex> lock(g_mutex);
++            blockAutomaticallyLocked(message);
++            return;
++        }
++        const QByteArray bootrom = bootrom_file.readAll();
++        bootrom_file.close();
++        const BootromScanResult scan = SocIdTargetMinter::scanBootrom(bootrom);
++        LOGI("local target BootROM: path=%s size=%d sha256=%s features: "
++             "MMM=%d sel5_sub5=%d sel5_sub7=%d verifier_sub7=%d bit7_keyrec=%d "
++             "gate_707b=%d sentinel=%d key_table_base=0x%x key_slots=%d",
++             qPrintable(local_bootrom), bootrom.size(),
++             qPrintable(SocIdCertBuilder::sha256Hex(bootrom)),
++             scan.mmm_magic ? 1 : 0, scan.sel5_parser_sub5 ? 1 : 0,
++             scan.sel5_parser_sub7 ? 1 : 0, scan.sel5_verifier_sub7 ? 1 : 0,
++             scan.block4_bit7_rom_keyrec ? 1 : 0, scan.fuse_gate_707b ? 1 : 0,
++             scan.sentinel_both ? 1 : 0, scan.key_table_base, scan.key_slots);
++        if (!scan.candidate_selector5_sub7 || !scan.fuse_gate_707b ||
++                scan.key_table_base < 0) {
++            const QString message = SocIdTargetMinter::describeUnsupportedBootrom(
++                    scan, hwcode_valid ? static_cast<quint16>(hwcode) : 0);
++            std::lock_guard<std::mutex> lock(g_mutex);
++            blockAutomaticallyLocked(message);
++            return;
++        }
++        target_slot = bootrom.mid(scan.key_table_base, 0x20C);
++        if (!SocIdTargetMinter::validateRomSlot(target_slot, &error)) {
++            const QString message = QStringLiteral(
++                    "SPFlash cannot mint a target-specific cert package for this device: "
++                    "local target BootROM slot A0 invalid (%1). No 0xE0 was sent. "
++                    "Supply a cert manually in Security Mode > Certification File.")
++                    .arg(error);
++            std::lock_guard<std::mutex> lock(g_mutex);
++            blockAutomaticallyLocked(message);
++            return;
++        }
++        target_source = QStringLiteral("local-bootrom:%1 sha256=%2 slot_offset=0x%3")
++                .arg(local_bootrom, SocIdCertBuilder::sha256Hex(bootrom))
++                .arg(scan.key_table_base, 0, 16);
++    } else {
++        if (!hwcode_valid) {
++            const QString message = QStringLiteral(
++                    "SPFlash cannot mint a target-specific cert package for this device: "
++                    "live 0xFD hwcode was not captured and no local target BootROM file was found "
++                    "(set SPFLASH_BOOTROM_PATH or place bootrom.bin / bootrom_<hwcode>.bin beside "
++                    "SPFlashToolV6.exe or in Libs). No 0xE0 was sent. "
++                    "Supply a cert manually in Security Mode > Certification File.");
++            std::lock_guard<std::mutex> lock(g_mutex);
++            blockAutomaticallyLocked(message);
++            return;
++        }
++        if (!known_supported) {
++            const QString message = SocIdTargetMinter::describeUnsupportedHwcode(
++                    static_cast<quint16>(hwcode));
++            std::lock_guard<std::mutex> lock(g_mutex);
++            blockAutomaticallyLocked(message);
++            return;
++        }
++        target_slot = SocIdTargetMinter::knownCandidateSlotA0();
++        target_source = QStringLiteral("known-candidate:%1 hwcode=0x%2 live_verified=%3 "
++                                       "shared_slot_A0")
++                .arg(target_name)
++                .arg(hwcode, 4, 16, QLatin1Char('0'))
++                .arg(live_verified ? QStringLiteral("true") : QStringLiteral("false"));
++        if (!live_verified) {
++            LOGI("target hwcode=0x%04x (%s) is a static selector-5 candidate sharing the "
++                 "known slot A0; no live/emulator proof for this BootROM",
++                 static_cast<unsigned int>(hwcode), qPrintable(target_name));
++        }
++    }
++    LOGI("target slot A0: source=%s keyrec_sha256=%s modulus_sha256=%s",
++         qPrintable(target_source),
++         qPrintable(SocIdCertBuilder::sha256Hex(target_slot)),
++         qPrintable(SocIdCertBuilder::sha256Hex(target_slot.mid(0x10C, 0x100))));
++
++    QByteArray cert;
++    QString cert_mode;
++    if (SocIdTargetMinter::templateEmbedsRomSlot(template_blob, target_slot)) {
++        cert_mode = QStringLiteral("token-patch");
++        LOGI("cert path: template already embeds target ROM slot A0; token-only patch");
++        cert = SocIdCertBuilder::patchCertPackage(template_path, soc_id, &error);
++        if (cert.isEmpty()) {
++            const QString message = QStringLiteral(
++                    "SPFlash cannot mint a target-specific cert package for this device: %1. "
++                    "No 0xE0 was sent. Supply a cert manually in Security Mode > Certification File.")
++                    .arg(error);
++            std::lock_guard<std::mutex> lock(g_mutex);
++            blockAutomaticallyLocked(message);
++            return;
++        }
++    } else {
++        cert_mode = QStringLiteral("mint");
++        LOGI("cert path: template ROM slot differs from target slot; minting fresh "
++             "constrained K1/K2/K3 package in-process");
++        if (!SocIdTargetMinter::mintPackage(template_blob, target_slot, soc_id,
++                                            &cert, &error)) {
++            const QString message = QStringLiteral(
++                    "SPFlash cannot mint a target-specific cert package for this device: %1. "
++                    "No 0xE0 was sent. Supply a cert manually in Security Mode > Certification File.")
++                    .arg(error);
++            std::lock_guard<std::mutex> lock(g_mutex);
++            blockAutomaticallyLocked(message);
++            return;
++        }
++    }
++
++    {
++        QFile file(g_outCertPath);
++        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
++            const QString message = QStringLiteral(
++                    "SPFlash cannot mint a target-specific cert package for this device: "
++                    "cannot rewrite temporary cert '%1': %2. No 0xE0 was sent. "
++                    "Supply a cert manually in Security Mode > Certification File.")
++                    .arg(g_outCertPath, file.errorString());
++            std::lock_guard<std::mutex> lock(g_mutex);
++            blockAutomaticallyLocked(message);
++            return;
++        }
++        if (file.write(cert) != cert.size() || !file.flush()) {
++            const QString error_string = file.errorString();
++            file.close();
++            const QString message = QStringLiteral(
++                    "SPFlash cannot mint a target-specific cert package for this device: "
++                    "cannot write temporary cert '%1': %2. No 0xE0 was sent. "
++                    "Supply a cert manually in Security Mode > Certification File.")
++                    .arg(g_outCertPath, error_string);
++            std::lock_guard<std::mutex> lock(g_mutex);
++            blockAutomaticallyLocked(message);
++            return;
++        }
++        file.close();
++    }
++
++    {
++        std::lock_guard<std::mutex> lock(g_mutex);
++        g_captured = true;
++        g_patchFailed = false;
++        g_blockE0 = false;
++        g_e0Intercepted = false;
++        g_lastError.clear();
++        g_state = CaptureState::Done;
++    }
++
++    const QByteArray soc_digest = QCryptographicHash::hash(
++            soc_id, QCryptographicHash::Sha256).toHex();
++    const QString hwcode_text = hwcode_valid
++            ? QStringLiteral("0x%1").arg(hwcode, 4, 16, QLatin1Char('0'))
++            : QStringLiteral("unknown");
++    LOGI("auto-captured live 0xE7 SOC_ID from flash.dll: sha256=%s hwcode=%s "
++         "profile=%s template=%s template_sha256=%s cert=%s sha256=%s xor16=0x%04x "
++         "token_offset=0xa40 mode=%s target=%s",
++         qPrintable(QString::fromLatin1(soc_digest)),
++         qPrintable(hwcode_text),
++         qPrintable(profile),
++         qPrintable(template_path),
++         qPrintable(SocIdCertBuilder::sha256Hex(template_blob)),
++         qPrintable(g_outCertPath),
++         qPrintable(SocIdCertBuilder::sha256Hex(cert)),
++         static_cast<unsigned int>(SocIdCertBuilder::xor16Le(cert)),
++         qPrintable(cert_mode),
++         qPrintable(target_source));
++}
++
++ModulePatch *findPatchForCaller(void *return_address)
++{
++    const quintptr address = reinterpret_cast<quintptr>(return_address);
++    for (ModulePatch &patch : g_patches) {
++        if (address >= patch.base && address < patch.end) {
++            return &patch;
++        }
++    }
++    return nullptr;
++}
++
++int __fastcall hookReadWrapper(void *self, void *dummy, unsigned char *buf, int len, int timeout)
++{
++    ModulePatch *patch = findPatchForCaller(_ReturnAddress());
++    if (!patch || !patch->original_read) {
++        return -1;
++    }
++    const int result = patch->original_read(self, dummy, buf, len, timeout);
++    if (result > 0 && buf) {
++        bool do_followup = false;
++        void *context = nullptr;
++        QByteArray soc_id;
++        {
++            std::lock_guard<std::mutex> lock(g_mutex);
++            if (timeout > 0) {
++                g_lastTimeout = timeout;
++            }
++            if (g_debugReads < 160) {
++                ++g_debugReads;
++                LOGI("hook BROM read: ret=%d state=%d first=%02x %02x %02x %02x",
++                     result, static_cast<int>(g_state),
++                     result > 0 ? buf[0] : 0, result > 1 ? buf[1] : 0,
++                     result > 2 ? buf[2] : 0, result > 3 ? buf[3] : 0);
++            }
++            consumeReadLocked(self, buf, result);
++            if (g_state == CaptureState::FollowupPending) {
++                do_followup = true;
++                context = g_deviceContext;
++                soc_id = g_pendingSocId;
++                g_state = CaptureState::Processing;
++            }
++        }
++        if (do_followup) {
++            performE7Followup(patch, context, soc_id);
++        }
++    }
++    return result;
++}
++
++int __fastcall hookWriteWrapper(void *self, void *dummy,
++                                const unsigned char *buf, int len, int timeout)
++{
++    ModulePatch *patch = findPatchForCaller(_ReturnAddress());
++    if (!patch || !patch->original_write) {
++        return -1;
++    }
++    if (buf && len == 1 && static_cast<quint8>(buf[0]) == 0xE0) {
++        std::lock_guard<std::mutex> lock(g_mutex);
++        if (g_blockE0 || !g_captured) {
++            g_e0Intercepted = true;
++            if (g_lastError.isEmpty()) {
++                g_patchFailed = true;
++                g_lastError = QStringLiteral(
++                        "SPFlash cannot mint a target-specific cert package for this device: "
++                        "automatic SoC-ID cert was not completed before 0xE0. "
++                        "No 0xE0 was sent. Supply a cert manually in Security Mode > "
++                        "Certification File.");
++            }
++            LOGI("hook BROM write: BLOCKED 0xE0 before send (state=%d): %s",
++                 static_cast<int>(g_state), qPrintable(g_lastError));
++            return -1;
++        }
++    }
++    const int result = patch->original_write(self, dummy, buf, len, timeout);
++    if (result > 0 && buf) {
++        std::lock_guard<std::mutex> lock(g_mutex);
++        if (timeout > 0) {
++            g_lastTimeout = timeout;
++        }
++        if (g_debugWrites < 160) {
++            ++g_debugWrites;
++            LOGI("hook BROM write: ret=%d state=%d first=%02x %02x %02x %02x",
++                 result, static_cast<int>(g_state),
++                 len > 0 ? buf[0] : 0, len > 1 ? buf[1] : 0,
++                 len > 2 ? buf[2] : 0, len > 3 ? buf[3] : 0);
++        }
++        if (len == 1 && g_state == CaptureState::Idle) {
++            if (buf[0] == 0xFD) {
++                g_deviceContext = self;
++                g_accum.clear();
++                g_pendingSocId.clear();
++                g_hwcode = -1;
++                g_hwcodeValid = false;
++                g_state = CaptureState::WaitHwEcho;
++            } else if (buf[0] == 0xE7) {
++                g_deviceContext = self;
++                g_accum.clear();
++                g_pendingSocId.clear();
++                g_state = CaptureState::WaitEcho;
++            }
++        }
++    }
++    return result;
++}
++
++struct FlashModule {
++    HMODULE module;
++    BYTE *base;
++    SIZE_T size;
++};
++
++std::vector<FlashModule> findFlashModules()
++{
++    std::vector<FlashModule> modules;
++    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
++    if (snapshot != INVALID_HANDLE_VALUE) {
++        MODULEENTRY32W entry;
++        entry.dwSize = sizeof(entry);
++        if (Module32FirstW(snapshot, &entry)) {
++            do {
++                const wchar_t *name = entry.szModule;
++                const wchar_t *slash = wcsrchr(name, L'\\');
++                if (slash) {
++                    name = slash + 1;
++                }
++                if (_wcsicmp(name, L"flash.dll") == 0) {
++                    FlashModule item;
++                    item.module = reinterpret_cast<HMODULE>(entry.modBaseAddr);
++                    item.base = reinterpret_cast<BYTE *>(entry.modBaseAddr);
++                    item.size = entry.modBaseSize;
++                    modules.push_back(item);
++                }
++            } while (Module32NextW(snapshot, &entry));
++        }
++        CloseHandle(snapshot);
++    }
++    HMODULE main_module = GetModuleHandleW(L"flash.dll");
++    if (main_module) {
++        const bool found = std::any_of(modules.begin(), modules.end(),
++                [main_module](const FlashModule &item) { return item.module == main_module; });
++        if (!found) {
++            MODULEINFO info;
++            std::memset(&info, 0, sizeof(info));
++            GetModuleInformation(GetCurrentProcess(), main_module, &info, sizeof(info));
++            FlashModule item;
++            item.module = main_module;
++            item.base = static_cast<BYTE *>(info.lpBaseOfDll);
++            item.size = info.SizeOfImage;
++            if (!item.base) {
++                item.base = reinterpret_cast<BYTE *>(main_module);
++            }
++            modules.push_back(item);
++        }
++    }
++    return modules;
++}
++
++BYTE *makeTrampoline(BYTE *function)
++{
++    BYTE *trampoline = static_cast<BYTE *>(VirtualAlloc(
++            nullptr, 32, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
++    if (!trampoline) {
++        return nullptr;
++    }
++    std::memcpy(trampoline, function, 5);
++    trampoline[5] = 0xE9;
++    const qintptr return_offset = reinterpret_cast<qintptr>(function + 5) -
++            reinterpret_cast<qintptr>(trampoline + 10);
++    const qint32 relative = static_cast<qint32>(return_offset);
++    std::memcpy(trampoline + 6, &relative, sizeof(relative));
++    FlushInstructionCache(GetCurrentProcess(), trampoline, 10);
++    return trampoline;
++}
++
++bool patchWrapper(BYTE *function, void *hook, BYTE **trampoline_out)
++{
++    static const BYTE expected[5] = {0x55, 0x8B, 0xEC, 0x6A, 0xFF};
++    if (std::memcmp(function, expected, sizeof(expected)) != 0) {
++        return false;
++    }
++    BYTE *trampoline = makeTrampoline(function);
++    if (!trampoline) {
++        return false;
++    }
++
++    DWORD old_protect = 0;
++    if (!VirtualProtect(function, 5, PAGE_EXECUTE_READWRITE, &old_protect)) {
++        VirtualFree(trampoline, 0, MEM_RELEASE);
++        return false;
++    }
++    function[0] = 0xE9;
++    const qintptr hook_offset = reinterpret_cast<qintptr>(hook) -
++            reinterpret_cast<qintptr>(function + 5);
++    const qint32 relative = static_cast<qint32>(hook_offset);
++    std::memcpy(function + 1, &relative, sizeof(relative));
++    DWORD ignored = 0;
++    VirtualProtect(function, 5, old_protect, &ignored);
++    FlushInstructionCache(GetCurrentProcess(), function, 5);
++    *trampoline_out = trampoline;
++    return true;
++}
++
++} // namespace
++
++void BromSocIdHook::setError(QString *error, const QString &message)
++{
++    if (error) {
++        *error = message;
++    }
++}
++
++bool BromSocIdHook::install(const QString &out_cert_path,
++                            QString *error)
++{
++    if (out_cert_path.isEmpty()) {
++        setError(error, QStringLiteral("automatic SoC-ID hook requires a cert path"));
++        return false;
++    }
++
++    {
++        std::lock_guard<std::mutex> lock(g_mutex);
++        g_outCertPath = out_cert_path;
++        g_captured = false;
++        g_patchFailed = false;
++        g_blockE0 = true;
++        g_e0Intercepted = false;
++        g_lastError.clear();
++        g_debugWrites = 0;
++        g_debugReads = 0;
++        g_hwcode = -1;
++        g_hwcodeValid = false;
++        g_pendingSocId.clear();
++        g_lastTimeout = 2000;
++        resetCaptureLocked();
++    }
++
++    if (g_hooksInstalled) {
++        return true;
++    }
++
++    const std::vector<FlashModule> modules = findFlashModules();
++    if (modules.empty()) {
++        setError(error, QStringLiteral("flash.dll is not loaded"));
++        return false;
++    }
++
++    for (const FlashModule &module : modules) {
++        BYTE *base = module.base;
++        BYTE *read_wrapper = base + kFlashReadWrapperRva;
++        BYTE *write_wrapper = base + kFlashWriteWrapperRva;
++        BYTE *read_trampoline = nullptr;
++        BYTE *write_trampoline = nullptr;
++        if (!patchWrapper(read_wrapper, reinterpret_cast<void *>(&hookReadWrapper),
++                          &read_trampoline)) {
++            setError(error, QStringLiteral("flash.dll read wrapper signature mismatch at %1")
++                      .arg(QString::number(reinterpret_cast<quintptr>(read_wrapper), 16)));
++            return false;
++        }
++        if (!patchWrapper(write_wrapper, reinterpret_cast<void *>(&hookWriteWrapper),
++                          &write_trampoline)) {
++            setError(error, QStringLiteral("flash.dll write wrapper signature mismatch at %1")
++                      .arg(QString::number(reinterpret_cast<quintptr>(write_wrapper), 16)));
++            return false;
++        }
++        ModulePatch patch;
++        patch.module = module.module;
++        patch.base = reinterpret_cast<quintptr>(base);
++        patch.end = patch.base + module.size;
++        patch.original_read = reinterpret_cast<ReadWrapperFn>(read_trampoline);
++        patch.original_write = reinterpret_cast<WriteWrapperFn>(write_trampoline);
++        g_patches.push_back(patch);
++        LOGI("automatic SoC-ID hook installed: flash=%p read=%p trampoline=%p write=%p trampoline=%p",
++             base, read_wrapper, read_trampoline, write_wrapper, write_trampoline);
++    }
++    LOGI("automatic SoC-ID hook patched %u flash.dll module(s)",
++         static_cast<unsigned int>(g_patches.size()));
++    g_hooksInstalled = true;
++    return true;
++}
++
++bool BromSocIdHook::wasCaptured()
++{
++    std::lock_guard<std::mutex> lock(g_mutex);
++    return g_captured;
++}
++
++bool BromSocIdHook::patchFailed()
++{
++    std::lock_guard<std::mutex> lock(g_mutex);
++    return g_patchFailed;
++}
++
++bool BromSocIdHook::e0Blocked()
++{
++    std::lock_guard<std::mutex> lock(g_mutex);
++    return g_e0Intercepted;
++}
++
++QString BromSocIdHook::lastError()
++{
++    std::lock_guard<std::mutex> lock(g_mutex);
++    return g_lastError;
++}
+diff --git a/Conn/BromSocIdHook.h b/Conn/BromSocIdHook.h
+new file mode 100644
+index 0000000..31e7c0f
+--- /dev/null
++++ b/Conn/BromSocIdHook.h
+@@ -0,0 +1,28 @@
++#ifndef BROMSOCIDHOOK_H
++#define BROMSOCIDHOOK_H
++
++#include <QByteArray>
++#include <QString>
++
++class BromSocIdHook
++{
++public:
++    // Installs in-process 5-byte JMP detours on flash.dll's BROM transport
++    // read/write wrappers. The hook captures the live 0xFD hwcode and 0xE7
++    // SOC_ID, injects read-only 0xD1 eFuse reads after the 0xE7 status, selects
++    // the final/ver2 profile from EFUSE_10810, and either token-patches the
++    // matching template or mints a target-specific package. When the target is
++    // unsupported or unreadable it blocks flash.dll's 0xE0 write before send.
++    static bool install(const QString &out_cert_path,
++                        QString *error = nullptr);
++
++    static bool wasCaptured();
++    static bool patchFailed();
++    static bool e0Blocked();
++    static QString lastError();
++
++private:
++    static void setError(QString *error, const QString &message);
++};
++
++#endif // BROMSOCIDHOOK_H
+diff --git a/Conn/Connection.cpp b/Conn/Connection.cpp
+index ee0905b..757b1c2 100644
+--- a/Conn/Connection.cpp
++++ b/Conn/Connection.cpp
+@@ -6,9 +6,12 @@
+ #include "../Inc/CFlashToolAPI.h"
+ #include "../Inc/error_code.h"
+ #include "ConnectionArgs.h"
++#include "BromSocIdHook.h"
+ #include "SocIdCertBuilder.h"
+ #include <QCryptographicHash>
+ #include <QDir>
++#include <QFile>
++#include <QUuid>
+ #include "../Cmd/ICmdCallBack.h"
+ #include "../Cmd/CmdExecutor.h"
+ #include "../Cmd/CmdWrapper.h"
+@@ -42,6 +45,9 @@ Connection::Connection(const std::shared_ptr<ConnectionArgs> conn_args,
+ Connection::~Connection()
+ {
+     CFlashToolAPI::cflashtool_destroy_session(m_hsession);
++    if (!m_generated_cert_path.isEmpty()) {
++        QFile::remove(m_generated_cert_path);
++    }
+ }
+ 
+ void Connection::connect()
+@@ -51,11 +57,11 @@ void Connection::connect()
+     assert(CONN_END_STAGE::CONN_UNKNOWN != m_conn_args->get_conn_end_strage());
+     assert(COM_PORT_TYPE::COM_PORT_UNKNOWN != m_conn_args->get_com_port_type());
+ 
+-    prepare_soc_id_cert();
+-
+     scan_com_port();
+     LOGI("scan device succeed, symbolic_link: %s", m_symbolic_link);
+ 
++    prepare_soc_id_cert();
++
+     m_da_hw_info.clear();
+ 
+     conn_brom();
+@@ -107,68 +113,121 @@ void Connection::prepare_soc_id_cert()
+ {
+     const QString soc_id_hex = m_conn_args->get_soc_id();
+     const QString soc_id_file = m_conn_args->get_soc_id_file();
+-    if (soc_id_hex.isEmpty() && soc_id_file.isEmpty()) {
++    const bool has_manual_soc_id = !soc_id_hex.isEmpty() || !soc_id_file.isEmpty();
++    const QString configured_cert = m_conn_args->get_cert_file();
++
++    // A cert-file supplied in Security Mode is used as-is and wins over the
++    // automatic SoC-ID crafting path, even if a manual SoC ID override exists.
++    if (!configured_cert.isEmpty()) {
++        LOGI("cert-file supplied; using it as-is (automatic SoC-ID craft skipped)");
+         return;
+     }
+ 
+     QString error;
++    QString package_path;
+     QByteArray soc_id;
+-    if (!soc_id_file.isEmpty()) {
+-        soc_id = SocIdCertBuilder::readSocIdFile(soc_id_file, &error);
++    if (has_manual_soc_id) {
++        package_path = SocIdCertBuilder::findDefaultTemplate(false, &error);
++        if (package_path.isEmpty()) {
++            LOGE("%s", qPrintable(error));
++            THROW_APP_EXCEPTION(E_ERROR, error)
++        }
++        if (!soc_id_file.isEmpty()) {
++            soc_id = SocIdCertBuilder::readSocIdFile(soc_id_file, &error);
++        } else {
++            soc_id = SocIdCertBuilder::parseSocIdHex(soc_id_hex, &error);
++        }
++        if (soc_id.isEmpty()) {
++            LOGE("SoC ID parse failed: %s", qPrintable(error));
++            THROW_APP_EXCEPTION(E_ERROR, error)
++        }
++        LOGI("using manual SoC ID override (advanced mode)");
++    }
++
++    QByteArray initial;
++    if (has_manual_soc_id) {
++        initial = SocIdCertBuilder::patchCertPackage(package_path, soc_id, &error);
++        if (initial.isEmpty()) {
++            LOGE("cert package patch failed: %s", qPrintable(error));
++            THROW_APP_EXCEPTION(E_ERROR, error)
++        }
+     } else {
+-        soc_id = SocIdCertBuilder::parseSocIdHex(soc_id_hex, &error);
++        // Placeholder token until flash.dll reads the live 0xE7 SOC_ID during
++        // the single BROM connect session; BromSocIdHook rewrites this file
++        // before flash.dll opens the cert file. Profile is selected live from
++        // EFUSE_10810, so either packaged template can seed the placeholder.
++        QString final_error;
++        QString ver2_error;
++        package_path = SocIdCertBuilder::findDefaultTemplate(false, &final_error);
++        if (package_path.isEmpty()) {
++            package_path = SocIdCertBuilder::findDefaultTemplate(true, &ver2_error);
++        }
++        if (package_path.isEmpty()) {
++            error = QStringLiteral("%1; %2").arg(final_error, ver2_error);
++            LOGE("%s", qPrintable(error));
++            THROW_APP_EXCEPTION(E_ERROR, error)
++        }
++        LOGI("automatic SoC-ID placeholder template: %s", qPrintable(package_path));
++        initial = SocIdCertBuilder::patchCertPackage(package_path, QByteArray(32, '\0'), &error);
++        if (initial.isEmpty()) {
++            LOGE("cert package validation failed: %s", qPrintable(error));
++            THROW_APP_EXCEPTION(E_ERROR, error)
++        }
+     }
+-    if (soc_id.isEmpty()) {
+-        LOGE("SoC ID parse failed: %s", qPrintable(error));
+-        THROW_APP_EXCEPTION(E_ERROR, error)
++
++    // Use a plain QFile closed before connect. QTemporaryFile keeps an internal
++    // handle open after close() in Qt 5.14, which makes flash.dll's cert
++    // CreateFileW (share mode FILE_SHARE_READ) fail with error 0x20.
++    m_generated_cert_path = QDir::tempPath() +
++            QStringLiteral("/SPFlashToolV6_socid_%1.cert")
++            .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
++    {
++        QFile cert_file(m_generated_cert_path);
++        if (!cert_file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
++            const QString message = QStringLiteral("cannot create temporary cert file '%1': %2")
++                    .arg(m_generated_cert_path, cert_file.errorString());
++            LOGE("%s", qPrintable(message));
++            m_generated_cert_path.clear();
++            THROW_APP_EXCEPTION(E_ERROR, message)
++        }
++        if (cert_file.write(initial) != initial.size() || !cert_file.flush()) {
++            const QString message = QStringLiteral("cannot write temporary cert file '%1': %2")
++                    .arg(m_generated_cert_path, cert_file.errorString());
++            cert_file.close();
++            QFile::remove(m_generated_cert_path);
++            m_generated_cert_path.clear();
++            LOGE("%s", qPrintable(message));
++            THROW_APP_EXCEPTION(E_ERROR, message)
++        }
++        cert_file.close();
+     }
+ 
+-    const QString package_path = m_conn_args->get_cert_file();
+-    if (package_path.isEmpty()) {
+-        const QString message = QStringLiteral(
+-                "soc-id requires a 0xB00 cert package in cert-file/--cert_file");
+-        LOGE("%s", qPrintable(message));
+-        THROW_APP_EXCEPTION(E_ERROR, message)
++    if (has_manual_soc_id) {
++        const QByteArray soc_id_digest = QCryptographicHash::hash(soc_id, QCryptographicHash::Sha256);
++        LOGI("generated SoC-ID-specific cert: template=%s cert=%s sha256=%s xor16=0x%04x "
++             "soc_id_sha256=%s token_offset=0xa40 profile=manual",
++             qPrintable(package_path),
++             qPrintable(m_generated_cert_path),
++             qPrintable(SocIdCertBuilder::sha256Hex(initial)),
++             static_cast<unsigned int>(SocIdCertBuilder::xor16Le(initial)),
++             qPrintable(QString::fromLatin1(soc_id_digest.toHex())));
++        return;
+     }
+ 
+-    const QByteArray patched = SocIdCertBuilder::patchCertPackage(package_path, soc_id, &error);
+-    if (patched.isEmpty()) {
+-        LOGE("cert package patch failed: %s", qPrintable(error));
++    if (!BromSocIdHook::install(m_generated_cert_path, &error)) {
++        LOGE("automatic SoC-ID hook install failed: %s", qPrintable(error));
+         THROW_APP_EXCEPTION(E_ERROR, error)
+     }
+-
+-    m_generated_cert.reset(new QTemporaryFile(
+-            QDir::tempPath() + QStringLiteral("/SPFlashToolV6_socid_XXXXXX.cert")));
+-    if (!m_generated_cert->open()) {
+-        const QString message = QStringLiteral("cannot create temporary cert file: %1")
+-                .arg(m_generated_cert->errorString());
+-        LOGE("%s", qPrintable(message));
+-        THROW_APP_EXCEPTION(E_ERROR, message)
+-    }
+-    if (m_generated_cert->write(patched) != patched.size() || !m_generated_cert->flush()) {
+-        const QString message = QStringLiteral("cannot write temporary cert file: %1")
+-                .arg(m_generated_cert->errorString());
+-        LOGE("%s", qPrintable(message));
+-        THROW_APP_EXCEPTION(E_ERROR, message)
+-    }
+-    m_generated_cert->close();
+-
+-    const QByteArray soc_id_digest = QCryptographicHash::hash(soc_id, QCryptographicHash::Sha256);
+-    LOGI("generated SoC-ID-specific cert: template=%s cert=%s sha256=%s xor16=0x%04x "
+-         "soc_id_sha256=%s token_offset=0xa40",
+-         qPrintable(package_path),
+-         qPrintable(m_generated_cert->fileName()),
+-         qPrintable(SocIdCertBuilder::sha256Hex(patched)),
+-         static_cast<unsigned int>(SocIdCertBuilder::xor16Le(patched)),
+-         qPrintable(QString::fromLatin1(soc_id_digest.toHex())));
++    LOGI("automatic SoC-ID capture armed: cert=%s profile=auto(eFuse-selected) "
++         "target=auto(live-0xFD-or-local-BootROM)", qPrintable(m_generated_cert_path));
+ }
+ 
+ void Connection::conn_brom()
+ {
+     callbacks_struct_t cbs;
+     m_cmd_callback->setupBromCallbackStruct(&cbs);
+-    const QString cert_file = m_generated_cert
+-            ? m_generated_cert->fileName()
++    const QString cert_file = !m_generated_cert_path.isEmpty()
++            ? m_generated_cert_path
+             : m_conn_args->get_cert_file();
+     LOGI("connect brom START, connection options: %s,\tauth file: %s,\tcert file: %s.",
+         m_conn_args->get_brom_conn_options().toStdString().c_str(),
+@@ -180,8 +239,29 @@ void Connection::conn_brom()
+                                                 m_conn_args->get_auth_file(),
+                                                 cert_file,
+                                                 &cbs);
++    const bool hook_patch_failed = BromSocIdHook::patchFailed();
++    const QString hook_error = hook_patch_failed ? BromSocIdHook::lastError() : QString();
++    const bool automatic_capture = m_conn_args->get_cert_file().isEmpty() &&
++            m_conn_args->get_soc_id().isEmpty() && m_conn_args->get_soc_id_file().isEmpty();
++    if (hook_patch_failed) {
++        LOGE("automatic SoC-ID cert generation failed: %s", qPrintable(hook_error));
++    }
+     if (FAIL(hresult)) {
+         QString error_msg = CFlashToolAPI::cflashtool_get_last_error_msg(m_hsession);
++        if (automatic_capture) {
++            LOGI("automatic SoC-ID capture state at connect failure: captured=%s patch_failed=%s "
++                 "e0_blocked=%s",
++                 BromSocIdHook::wasCaptured() ? "true" : "false",
++                 BromSocIdHook::patchFailed() ? "true" : "false",
++                 BromSocIdHook::e0Blocked() ? "true" : "false");
++        }
++        if (hook_patch_failed && !hook_error.isEmpty() &&
++                !error_msg.contains(hook_error)) {
++            if (!error_msg.isEmpty()) {
++                error_msg += QStringLiteral("\n");
++            }
++            error_msg += hook_error;
++        }
+         quint32 e0_raw_code = 0;
+         if (SocIdCertBuilder::extractE0RejectionCode(error_msg, &e0_raw_code)) {
+             const QString classification = SocIdCertBuilder::describeE0Rejection(e0_raw_code);
+@@ -193,6 +273,16 @@ void Connection::conn_brom()
+             static_cast<int>(hresult), qPrintable(error_msg));
+         THROW_APP_EXCEPTION(static_cast<int>(hresult), error_msg)
+     }
++    if (automatic_capture && hook_patch_failed) {
++        const QString refusal = hook_error.isEmpty()
++                ? QStringLiteral("SPFlash cannot mint a target-specific cert package for this device: "
++                                 "automatic SoC-ID cert was not completed. Supply a cert manually "
++                                 "in Security Mode > Certification File.")
++                : hook_error;
++        LOGE("connect brom refused success without completed automatic cert: %s",
++             qPrintable(refusal));
++        THROW_APP_EXCEPTION(E_ERROR, refusal)
++    }
+     LOGI("connect brom successed.");
+ }
+ 
+diff --git a/Conn/Connection.h b/Conn/Connection.h
+index 37d3765..178792e 100644
+--- a/Conn/Connection.h
++++ b/Conn/Connection.h
+@@ -1,8 +1,8 @@
+-﻿#ifndef CONNECTION_H
++#ifndef CONNECTION_H
+ #define CONNECTION_H
+ 
+ #include <memory>
+-#include <QTemporaryFile>
++#include <QString>
+ 
+ #include "../Inc/CFlashToolTypes.h"
+ #include "../Inc/Flash.Mode.Struct.h"
+@@ -44,7 +44,7 @@ private:
+     std::shared_ptr<ICmdCallBack> m_cmd_callback;
+     std::shared_ptr<CmdWrapper> m_conn_da_cmd_wrapper;
+     std::shared_ptr<SetRuntimeParaCmdXML> m_runtime_paramter;
+-    std::unique_ptr<QTemporaryFile> m_generated_cert;
++    QString m_generated_cert_path;
+     HSESSION m_hsession;
+ 
+     char m_symbolic_link[COM_PORT_NAME_MAX_LENGTH] = {0};
+diff --git a/Conn/SocIdCertBuilder.cpp b/Conn/SocIdCertBuilder.cpp
+index f7fd846..da5a40c 100644
+--- a/Conn/SocIdCertBuilder.cpp
++++ b/Conn/SocIdCertBuilder.cpp
+@@ -1,7 +1,10 @@
+-#include "SocIdCertBuilder.h"
++﻿#include "SocIdCertBuilder.h"
+ 
++#include <QCoreApplication>
+ #include <QCryptographicHash>
++#include <QDir>
+ #include <QFile>
++#include <QFileInfo>
+ #include <QRegularExpression>
+ 
+ namespace {
+@@ -138,8 +141,13 @@ QByteArray SocIdCertBuilder::patchCertPackage(const QString &package_path,
+         }
+         const int entry_size = readLe16(blob, offset + 8);
+         const int entry_type = static_cast<int>((readLe32(blob, offset + 0xC) >> 16) & 0xF);
+-        if (entry_size <= 0 || offset + entry_size > blob.size() ||
+-                entry_type != expected_types[i]) {
++        // The genuine 0xB00 package ends with a type-4 node whose declared
++        // 0x144 size extends past EOF (0xa30 + 0x144 = 0xb74); the BootROM
++        // scanner only needs its 0x10-byte header and reads the token at
++        // 0xa40. Bound checks apply to the first three entries only, matching
++        // the vetted layout in yunluo_tokenpkg_audit.py parse_pkg().
++        if (entry_size <= 0 || entry_type != expected_types[i] ||
++                (i < 3 && offset + entry_size > blob.size())) {
+             setError(error, QStringLiteral("cert package bad TLV at 0x%1: type=%2 size=0x%3")
+                      .arg(offset, 0, 16).arg(entry_type).arg(entry_size, 0, 16));
+             return QByteArray();
+@@ -163,6 +171,59 @@ QByteArray SocIdCertBuilder::patchCertPackage(const QString &package_path,
+     return blob;
+ }
+ 
++QString SocIdCertBuilder::findDefaultTemplate(bool use_ver2, QString *error)
++{
++    const QString file_name = use_ver2
++            ? QStringLiteral("tokpkg_sub7_ver2.bin")
++            : QStringLiteral("tokpkg_sub7_final.bin");
++    const QString app_dir = QCoreApplication::applicationDirPath();
++    const QStringList candidates {
++        QDir(app_dir).filePath(file_name),
++        QDir(app_dir + QStringLiteral("/Libs")).filePath(file_name),
++        QDir::cleanPath(app_dir + QStringLiteral("/../../Libs/") + file_name),
++        QDir::cleanPath(app_dir + QStringLiteral("/../../../Libs/") + file_name),
++    };
++    for (const QString &path : candidates) {
++        if (QFileInfo::exists(path)) {
++            return QDir::cleanPath(path);
++        }
++    }
++    setError(error, QStringLiteral(
++            "automatic SoC-ID cert requires %1 beside SPFlashToolV6.exe or in Libs")
++             .arg(file_name));
++    return QString();
++}
++
++bool SocIdCertBuilder::validateTemplateProfile(const QByteArray &blob, bool use_ver2,
++                                                QString *error)
++{
++    if (blob.size() != kPackageSize) {
++        setError(error, QStringLiteral("cert template size is %1, expected 0xB00")
++                 .arg(blob.size()));
++        return false;
++    }
++    const char *expected_sha = use_ver2
++            ? "a7ac155ed70b9ffcca30b67463460b01e62cd608b685273dd3e3f1d05fbee19b"
++            : "37e193785af5027c4aac0f1099607bc86dd92599912b4f376f8e53b6cc94f6ec";
++    const QString actual_sha = sha256Hex(blob);
++    if (actual_sha != QLatin1String(expected_sha)) {
++        setError(error, QStringLiteral("cert template sha256 %1 does not match expected %2 profile %3")
++                 .arg(actual_sha, QLatin1String(expected_sha),
++                      use_ver2 ? QStringLiteral("ver2") : QStringLiteral("final")));
++        return false;
++    }
++    const quint16 expected_version = use_ver2 ? 0xDF : 0x1F;
++    const quint16 expected_major = use_ver2 ? 2 : 1;
++    if (readLe16(blob, 0x5DC) != expected_major ||
++            readLe16(blob, 0x5DE) != expected_version) {
++        setError(error, QStringLiteral("cert template version pair (%1,%2) does not match %3 profile")
++                 .arg(readLe16(blob, 0x5DC)).arg(readLe16(blob, 0x5DE))
++                 .arg(use_ver2 ? QStringLiteral("ver2") : QStringLiteral("final")));
++        return false;
++    }
++    return true;
++}
++
+ QString SocIdCertBuilder::sha256Hex(const QByteArray &data)
+ {
+     return QString::fromLatin1(QCryptographicHash::hash(data, QCryptographicHash::Sha256).toHex());
+diff --git a/Conn/SocIdCertBuilder.h b/Conn/SocIdCertBuilder.h
+index b7e692a..57948dc 100644
+--- a/Conn/SocIdCertBuilder.h
++++ b/Conn/SocIdCertBuilder.h
+@@ -1,4 +1,4 @@
+-#ifndef SOCIDCERTBUILDER_H
++﻿#ifndef SOCIDCERTBUILDER_H
+ #define SOCIDCERTBUILDER_H
+ 
+ #include <QByteArray>
+@@ -13,6 +13,9 @@ public:
+     static QByteArray patchCertPackage(const QString &package_path,
+                                        const QByteArray &soc_id,
+                                        QString *error = nullptr);
++    static QString findDefaultTemplate(bool use_ver2, QString *error = nullptr);
++    static bool validateTemplateProfile(const QByteArray &blob, bool use_ver2,
++                                        QString *error = nullptr);
+ 
+     static QString sha256Hex(const QByteArray &data);
+     static quint16 xor16Le(const QByteArray &data);
+diff --git a/Conn/SocIdTargetMinter.cpp b/Conn/SocIdTargetMinter.cpp
+new file mode 100644
+index 0000000..5f500fe
+--- /dev/null
++++ b/Conn/SocIdTargetMinter.cpp
+@@ -0,0 +1,1101 @@
++﻿#include "SocIdTargetMinter.h"
++
++#include <QCryptographicHash>
++#include <QRandomGenerator>
++#include <QStringList>
++
++#include <algorithm>
++#include <cstring>
++#include <memory>
++
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++
++namespace {
++
++struct bignum_st;
++typedef struct bignum_st BIGNUM;
++struct bignum_ctx;
++typedef struct bignum_ctx BN_CTX;
++
++const int kPackageSize = 0xB00;
++const int kTokenOffset = 0xA40;
++const int kTokenLength = 0x20;
++const int kRomSlotSize = 0x20C;
++const int kKeyTableStride = 0x20C;
++const unsigned long kRsaExponent = 65537UL;
++
++void setError(QString *error, const QString &message)
++{
++    if (error) {
++        *error = message;
++    }
++}
++
++quint32 readLe32(const QByteArray &data, int offset)
++{
++    return static_cast<quint32>(static_cast<quint8>(data.at(offset))) |
++            (static_cast<quint32>(static_cast<quint8>(data.at(offset + 1))) << 8) |
++            (static_cast<quint32>(static_cast<quint8>(data.at(offset + 2))) << 16) |
++            (static_cast<quint32>(static_cast<quint8>(data.at(offset + 3))) << 24);
++}
++
++quint16 readLe16(const QByteArray &data, int offset)
++{
++    return static_cast<quint16>(static_cast<quint8>(data.at(offset))) |
++            (static_cast<quint16>(static_cast<quint8>(data.at(offset + 1))) << 8);
++}
++
++QByteArray readLe32Bytes(quint32 value)
++{
++    QByteArray out(4, '\0');
++    out[0] = static_cast<char>(value & 0xFF);
++    out[1] = static_cast<char>((value >> 8) & 0xFF);
++    out[2] = static_cast<char>((value >> 16) & 0xFF);
++    out[3] = static_cast<char>((value >> 24) & 0xFF);
++    return out;
++}
++
++QByteArray sha256(const QByteArray &data)
++{
++    return QCryptographicHash::hash(data, QCryptographicHash::Sha256);
++}
++
++QByteArray randomBytes(int count)
++{
++    QByteArray out(count, '\0');
++    QRandomGenerator *generator = QRandomGenerator::system();
++    int offset = 0;
++    while (offset < count) {
++        const quint32 value = generator->generate();
++        for (int i = 0; i < 4 && offset < count; ++i, ++offset) {
++            out[offset] = static_cast<char>((value >> (8 * i)) & 0xFF);
++        }
++    }
++    return out;
++}
++
++bool containsBytes(const QByteArray &data, const char *needle, int needle_len, int from = 0)
++{
++    if (!needle || needle_len <= 0 || from < 0) {
++        return false;
++    }
++    const int last = data.size() - needle_len;
++    for (int i = from; i <= last; ++i) {
++        if (std::memcmp(data.constData() + i, needle, static_cast<size_t>(needle_len)) == 0) {
++            return true;
++        }
++    }
++    return false;
++}
++
++int findBytes(const QByteArray &data, const char *needle, int needle_len, int from = 0)
++{
++    if (!needle || needle_len <= 0 || from < 0) {
++        return -1;
++    }
++    const int last = data.size() - needle_len;
++    for (int i = from; i <= last; ++i) {
++        if (std::memcmp(data.constData() + i, needle, static_cast<size_t>(needle_len)) == 0) {
++            return i;
++        }
++    }
++    return -1;
++}
++
++bool containsParserSub7(const QByteArray &data)
++{
++    static const int pattern[] = {0x05, 0x28, -1, 0xD0, 0x07, 0x28, -1, 0xD0, 0x46, 0xF2, 0x35};
++    const int length = sizeof(pattern) / sizeof(pattern[0]);
++    const int last = data.size() - length;
++    for (int i = 0; i <= last; ++i) {
++        bool match = true;
++        for (int j = 0; j < length; ++j) {
++            if (pattern[j] >= 0 &&
++                    static_cast<quint8>(data.at(i + j)) != static_cast<quint8>(pattern[j])) {
++                match = false;
++                break;
++            }
++        }
++        if (match) {
++            return true;
++        }
++    }
++    return false;
++}
++
++bool isSubtypeByte(quint8 value)
++{
++    return value == 0x28 || value == 0x29;
++}
++
++bool containsVerifierSub7(const QByteArray &data)
++{
++    // \x02[\x28\x29].\xd0\x05[\x28\x29].\xd0\x06[\x28\x29].\xd0\x07[\x28\x29].\xd0\x46\xf2\x35
++    const int length = 19;
++    const int last = data.size() - length;
++    for (int i = 0; i <= last; ++i) {
++        const quint8 *p = reinterpret_cast<const quint8 *>(data.constData() + i);
++        if (p[0] == 0x02 && isSubtypeByte(p[1]) && p[3] == 0xD0 &&
++                p[4] == 0x05 && isSubtypeByte(p[5]) && p[7] == 0xD0 &&
++                p[8] == 0x06 && isSubtypeByte(p[9]) && p[11] == 0xD0 &&
++                p[12] == 0x07 && isSubtypeByte(p[13]) && p[15] == 0xD0 &&
++                p[16] == 0x46 && p[17] == 0xF2 && p[18] == 0x35) {
++            return true;
++        }
++    }
++    return false;
++}
++
++void findKeyTable(const QByteArray &blob, int *base, int *slot_count)
++{
++    *base = -1;
++    *slot_count = 0;
++    static const char header[8] = {0x02, 0x00, 0x00, 0x00,
++                                   static_cast<char>(0x80), 0x00, 0x00, 0x00};
++    static const char exp[4] = {0x01, 0x00, 0x01, 0x00};
++    const int limit = blob.size() - kKeyTableStride * 3;
++    int pos = 0;
++    while (pos < limit) {
++        const int i = findBytes(blob, header, sizeof(header), pos);
++        if (i < 0 || i >= limit) {
++            break;
++        }
++        if (std::memcmp(blob.constData() + i + 0xC, exp, sizeof(exp)) != 0) {
++            pos = i + 1;
++            continue;
++        }
++        int count = 1;
++        int j = i + kKeyTableStride;
++        while (j + 0x10 <= blob.size()) {
++            if (std::memcmp(blob.constData() + j, header, sizeof(header)) == 0 &&
++                    std::memcmp(blob.constData() + j + 0xC, exp, sizeof(exp)) == 0) {
++                ++count;
++                j += kKeyTableStride;
++            } else {
++                break;
++            }
++        }
++        if (count >= 4) {
++            *base = i;
++            *slot_count = count;
++            return;
++        }
++        pos = i + 1;
++    }
++}
++
++struct BnApi {
++    HMODULE module = nullptr;
++    BIGNUM *(*BN_new)() = nullptr;
++    void (*BN_free)(BIGNUM *) = nullptr;
++    BIGNUM *(*BN_bin2bn)(const unsigned char *, int, BIGNUM *) = nullptr;
++    int (*BN_bn2bin)(const BIGNUM *, unsigned char *) = nullptr;
++    int (*BN_num_bits)(const BIGNUM *) = nullptr;
++    int (*BN_set_word)(BIGNUM *, unsigned long) = nullptr;
++    unsigned long (*BN_mod_word)(const BIGNUM *, unsigned long) = nullptr;
++    int (*BN_add_word)(BIGNUM *, unsigned long) = nullptr;
++    int (*BN_sub_word)(BIGNUM *, unsigned long) = nullptr;
++    BIGNUM *(*BN_dup)(const BIGNUM *) = nullptr;
++    int (*BN_copy)(BIGNUM *, const BIGNUM *) = nullptr;
++    int (*BN_add)(BIGNUM *, const BIGNUM *, const BIGNUM *) = nullptr;
++    int (*BN_sub)(BIGNUM *, const BIGNUM *, const BIGNUM *) = nullptr;
++    int (*BN_mul)(BIGNUM *, const BIGNUM *, const BIGNUM *, BN_CTX *) = nullptr;
++    int (*BN_div)(BIGNUM *, BIGNUM *, const BIGNUM *, const BIGNUM *, BN_CTX *) = nullptr;
++    int (*BN_cmp)(const BIGNUM *, const BIGNUM *) = nullptr;
++    int (*BN_lshift)(BIGNUM *, const BIGNUM *, int) = nullptr;
++    int (*BN_rshift1)(BIGNUM *, const BIGNUM *) = nullptr;
++    int (*BN_mod_exp)(BIGNUM *, const BIGNUM *, const BIGNUM *, const BIGNUM *, BN_CTX *) = nullptr;
++    BIGNUM *(*BN_mod_inverse)(BIGNUM *, const BIGNUM *, const BIGNUM *, BN_CTX *) = nullptr;
++    int (*BN_is_prime_ex)(const BIGNUM *, int, BN_CTX *, void *) = nullptr;
++    int (*BN_gcd)(BIGNUM *, const BIGNUM *, const BIGNUM *, BN_CTX *) = nullptr;
++    BN_CTX *(*BN_CTX_new)() = nullptr;
++    void (*BN_CTX_free)(BN_CTX *) = nullptr;
++
++    template <typename T>
++    bool resolve(T &fn, const char *name, QString *error)
++    {
++        const FARPROC proc = GetProcAddress(module, name);
++        if (!proc) {
++            setError(error, QStringLiteral("libeay32.dll is missing required export %1")
++                     .arg(QString::fromLatin1(name)));
++            return false;
++        }
++        fn = reinterpret_cast<T>(proc);
++        return true;
++    }
++
++    bool load(QString *error)
++    {
++        module = LoadLibraryW(L"libeay32.dll");
++        if (!module) {
++            setError(error, QStringLiteral("cannot load libeay32.dll for target key minting"));
++            return false;
++        }
++        return resolve(BN_new, "BN_new", error) &&
++                resolve(BN_free, "BN_free", error) &&
++                resolve(BN_bin2bn, "BN_bin2bn", error) &&
++                resolve(BN_bn2bin, "BN_bn2bin", error) &&
++                resolve(BN_num_bits, "BN_num_bits", error) &&
++                resolve(BN_set_word, "BN_set_word", error) &&
++                resolve(BN_mod_word, "BN_mod_word", error) &&
++                resolve(BN_add_word, "BN_add_word", error) &&
++                resolve(BN_sub_word, "BN_sub_word", error) &&
++                resolve(BN_dup, "BN_dup", error) &&
++                resolve(BN_copy, "BN_copy", error) &&
++                resolve(BN_add, "BN_add", error) &&
++                resolve(BN_sub, "BN_sub", error) &&
++                resolve(BN_mul, "BN_mul", error) &&
++                resolve(BN_div, "BN_div", error) &&
++                resolve(BN_cmp, "BN_cmp", error) &&
++                resolve(BN_lshift, "BN_lshift", error) &&
++                resolve(BN_rshift1, "BN_rshift1", error) &&
++                resolve(BN_mod_exp, "BN_mod_exp", error) &&
++                resolve(BN_mod_inverse, "BN_mod_inverse", error) &&
++                resolve(BN_is_prime_ex, "BN_is_prime_ex", error) &&
++                resolve(BN_gcd, "BN_gcd", error) &&
++                resolve(BN_CTX_new, "BN_CTX_new", error) &&
++                resolve(BN_CTX_free, "BN_CTX_free", error);
++    }
++};
++
++class Big
++{
++public:
++    Big(const BnApi &api, BIGNUM *value)
++        : api_(api), value_(value)
++    {
++    }
++
++    Big(Big &&other)
++        : api_(other.api_), value_(other.value_)
++    {
++        other.value_ = nullptr;
++    }
++
++    ~Big()
++    {
++        if (value_) {
++            api_.BN_free(value_);
++        }
++    }
++
++    BIGNUM *get() const { return value_; }
++    bool valid() const { return value_ != nullptr; }
++
++    BIGNUM *release()
++    {
++        BIGNUM *value = value_;
++        value_ = nullptr;
++        return value;
++    }
++
++    void reset(BIGNUM *value)
++    {
++        if (value_) {
++            api_.BN_free(value_);
++        }
++        value_ = value;
++    }
++
++private:
++    const BnApi &api_;
++    BIGNUM *value_;
++    Big(const Big &);
++    Big &operator=(const Big &);
++    Big &operator=(Big &&);
++};
++
++class BnCtx
++{
++public:
++    explicit BnCtx(const BnApi &api)
++        : api_(api), ctx_(api.BN_CTX_new())
++    {
++    }
++    ~BnCtx()
++    {
++        if (ctx_) {
++            api_.BN_CTX_free(ctx_);
++        }
++    }
++    BN_CTX *get() const { return ctx_; }
++    bool valid() const { return ctx_ != nullptr; }
++
++private:
++    const BnApi &api_;
++    BN_CTX *ctx_;
++    BnCtx(const BnCtx &);
++    BnCtx &operator=(const BnCtx &);
++};
++
++Big bigFromBytes(const BnApi &api, const QByteArray &data)
++{
++    return Big(api, api.BN_bin2bn(
++            reinterpret_cast<const unsigned char *>(data.constData()),
++            data.size(), nullptr));
++}
++
++Big bigFromWord(const BnApi &api, unsigned long word)
++{
++    Big result(api, api.BN_new());
++    if (result.valid()) {
++        api.BN_set_word(result.get(), word);
++    }
++    return result;
++}
++
++bool bigToFixedBytes(const BnApi &api, const BIGNUM *value, int length,
++                     QByteArray *out, QString *error)
++{
++    const int bits = api.BN_num_bits(value);
++    const int needed = (bits + 7) / 8;
++    if (needed > length) {
++        setError(error, QStringLiteral("bignum is %1 bytes, expected at most %2")
++                 .arg(needed).arg(length));
++        return false;
++    }
++    QByteArray buffer(length, '\0');
++    if (needed > 0) {
++        const int written = api.BN_bn2bin(
++                value, reinterpret_cast<unsigned char *>(buffer.data()) +
++                (length - needed));
++        if (written != needed) {
++            setError(error, QStringLiteral("BN_bn2bin returned %1, expected %2")
++                     .arg(written).arg(needed));
++            return false;
++        }
++    }
++    *out = buffer;
++    return true;
++}
++
++bool isPrimeCandidate(const BnApi &api, BN_CTX *ctx, const BIGNUM *candidate,
++                      bool *prime, QString *error)
++{
++    const int result = api.BN_is_prime_ex(candidate, 20, ctx, nullptr);
++    if (result < 0) {
++        setError(error, QStringLiteral("OpenSSL primality test failed"));
++        return false;
++    }
++    if (result != 1) {
++        *prime = false;
++        return true;
++    }
++    const unsigned long mod = api.BN_mod_word(candidate, kRsaExponent);
++    if (mod == static_cast<unsigned long>(-1)) {
++        setError(error, QStringLiteral("OpenSSL BN_mod_word failed"));
++        return false;
++    }
++    *prime = (mod != 1UL);
++    return true;
++}
++
++bool findPrimeFrom(const BnApi &api, BN_CTX *ctx,
++                   const Big &start, const Big *upper,
++                   Big *out, QString *error)
++{
++    Big candidate(api, api.BN_dup(start.get()));
++    if (!candidate.valid()) {
++        setError(error, QStringLiteral("BN_dup failed"));
++        return false;
++    }
++    if ((api.BN_mod_word(candidate.get(), 2UL) & 1UL) == 0UL) {
++        api.BN_add_word(candidate.get(), 1UL);
++    }
++    const int max_iterations = 200000;
++    for (int i = 0; i < max_iterations; ++i) {
++        if (upper && api.BN_cmp(candidate.get(), upper->get()) > 0) {
++            setError(error, QStringLiteral("no prime found below interval upper bound"));
++            return false;
++        }
++        bool prime = false;
++        if (!isPrimeCandidate(api, ctx, candidate.get(), &prime, error)) {
++            return false;
++        }
++        if (prime) {
++            out->reset(api.BN_dup(candidate.get()));
++            if (!out->valid()) {
++                setError(error, QStringLiteral("BN_dup failed for prime"));
++                return false;
++            }
++            return true;
++        }
++        api.BN_add_word(candidate.get(), 2UL);
++    }
++    setError(error, QStringLiteral("prime search exceeded %1 candidates").arg(max_iterations));
++    return false;
++}
++
++bool integerSqrt(const BnApi &api, BN_CTX *ctx, const BIGNUM *value,
++                 Big *out, QString *error)
++{
++    const int bits = api.BN_num_bits(value);
++    Big one = bigFromWord(api, 1);
++    Big x(api, api.BN_new());
++    if (!one.valid() || !x.valid() ||
++            !api.BN_lshift(x.get(), one.get(), (bits + 1) / 2)) {
++        setError(error, QStringLiteral("integer sqrt init failed"));
++        return false;
++    }
++    for (int i = 0; i < 200; ++i) {
++        Big quotient(api, api.BN_new());
++        Big remainder(api, api.BN_new());
++        Big sum(api, api.BN_new());
++        Big y(api, api.BN_new());
++        if (!quotient.valid() || !remainder.valid() || !sum.valid() || !y.valid() ||
++                !api.BN_div(quotient.get(), remainder.get(), value, x.get(), ctx) ||
++                !api.BN_add(sum.get(), x.get(), quotient.get()) ||
++                !api.BN_rshift1(y.get(), sum.get())) {
++            setError(error, QStringLiteral("integer sqrt iteration failed"));
++            return false;
++        }
++        if (api.BN_cmp(y.get(), x.get()) >= 0) {
++            break;
++        }
++        if (!api.BN_copy(x.get(), y.get())) {
++            setError(error, QStringLiteral("BN_copy failed"));
++            return false;
++        }
++    }
++    Big square(api, api.BN_new());
++    if (!square.valid()) {
++        setError(error, QStringLiteral("BN_new failed"));
++        return false;
++    }
++    for (int i = 0; i < 16; ++i) {
++        if (!api.BN_mul(square.get(), x.get(), x.get(), ctx)) {
++            setError(error, QStringLiteral("BN_mul failed"));
++            return false;
++        }
++        if (api.BN_cmp(square.get(), value) <= 0) {
++            out->reset(api.BN_dup(x.get()));
++            if (!out->valid()) {
++                setError(error, QStringLiteral("BN_dup failed"));
++                return false;
++            }
++            return true;
++        }
++        api.BN_sub_word(x.get(), 1UL);
++    }
++    setError(error, QStringLiteral("integer sqrt adjustment failed"));
++    return false;
++}
++
++QByteArray mgf1Sha256(const QByteArray &seed, int length)
++{
++    QByteArray out;
++    quint32 counter = 0;
++    while (out.size() < length) {
++        QByteArray encoded(4, '\0');
++        encoded[0] = static_cast<char>((counter >> 24) & 0xFF);
++        encoded[1] = static_cast<char>((counter >> 16) & 0xFF);
++        encoded[2] = static_cast<char>((counter >> 8) & 0xFF);
++        encoded[3] = static_cast<char>(counter & 0xFF);
++        out.append(sha256(seed + encoded));
++        ++counter;
++    }
++    return out.left(length);
++}
++
++bool pssSign(const BnApi &api, BN_CTX *ctx, const QByteArray &message,
++             const BIGNUM *modulus, const BIGNUM *private_exponent,
++             const QByteArray &salt, QByteArray *signature, QString *error)
++{
++    const int emBits = api.BN_num_bits(modulus) - 1;
++    const int emLen = (emBits + 7) / 8;
++    const int hLen = 32;
++    const int sLen = salt.size();
++    if (sLen != hLen || emLen != 256) {
++        setError(error, QStringLiteral("unexpected PSS parameters emLen=%1 salt=%2")
++                 .arg(emLen).arg(sLen));
++        return false;
++    }
++    const QByteArray mHash = sha256(message);
++    const QByteArray separator(8, '\0');
++    const QByteArray h = sha256(separator + mHash + salt);
++    const int dbLen = emLen - hLen - 1;
++    QByteArray db(dbLen, '\0');
++    db[dbLen - sLen - 1] = static_cast<char>(0x01);
++    for (int i = 0; i < sLen; ++i) {
++        db[dbLen - sLen + i] = salt.at(i);
++    }
++    const QByteArray dbMask = mgf1Sha256(h, dbLen);
++    QByteArray masked(dbLen, '\0');
++    for (int i = 0; i < dbLen; ++i) {
++        masked[i] = static_cast<char>(static_cast<quint8>(db.at(i)) ^
++                                      static_cast<quint8>(dbMask.at(i)));
++    }
++    const int clearBits = 8 * emLen - emBits;
++    masked[0] = static_cast<char>(static_cast<quint8>(masked.at(0)) & (0xFF >> clearBits));
++    QByteArray em = masked + h;
++    em.append(static_cast<char>(0xBC));
++
++    Big base = bigFromBytes(api, em);
++    Big result(api, api.BN_new());
++    if (!base.valid() || !result.valid() ||
++            !api.BN_mod_exp(result.get(), base.get(), private_exponent, modulus, ctx)) {
++        setError(error, QStringLiteral("PSS RSA private operation failed"));
++        return false;
++    }
++    if (!bigToFixedBytes(api, result.get(), 256, signature, error)) {
++        return false;
++    }
++    return true;
++}
++
++bool pssVerify(const BnApi &api, BN_CTX *ctx, const QByteArray &message,
++               const QByteArray &signature, const BIGNUM *modulus, QString *error)
++{
++    const int emBits = api.BN_num_bits(modulus) - 1;
++    const int emLen = (emBits + 7) / 8;
++    const int hLen = 32;
++    const int sLen = 32;
++    if (emLen != 256 || signature.size() != 256) {
++        setError(error, QStringLiteral("unexpected PSS verify sizes"));
++        return false;
++    }
++    Big sig = bigFromBytes(api, signature);
++    Big exponent = bigFromWord(api, kRsaExponent);
++    Big recovered(api, api.BN_new());
++    if (!sig.valid() || !exponent.valid() || !recovered.valid() ||
++            !api.BN_mod_exp(recovered.get(), sig.get(), exponent.get(), modulus, ctx)) {
++        setError(error, QStringLiteral("PSS verify RSA public operation failed"));
++        return false;
++    }
++    QByteArray em;
++    if (!bigToFixedBytes(api, recovered.get(), emLen, &em, error)) {
++        return false;
++    }
++    if (static_cast<quint8>(em.at(emLen - 1)) != 0xBC) {
++        setError(error, QStringLiteral("PSS verify trailer mismatch"));
++        return false;
++    }
++    const int dbLen = emLen - hLen - 1;
++    const QByteArray masked = em.left(dbLen);
++    const QByteArray h = em.mid(dbLen, hLen);
++    const QByteArray dbMask = mgf1Sha256(h, dbLen);
++    QByteArray db(dbLen, '\0');
++    for (int i = 0; i < dbLen; ++i) {
++        db[i] = static_cast<char>(static_cast<quint8>(masked.at(i)) ^
++                                  static_cast<quint8>(dbMask.at(i)));
++    }
++    const int clearBits = 8 * emLen - emBits;
++    db[0] = static_cast<char>(static_cast<quint8>(db.at(0)) & (0xFF >> clearBits));
++    for (int i = 0; i < dbLen - sLen - 1; ++i) {
++        if (db.at(i) != '\0') {
++            setError(error, QStringLiteral("PSS verify padding mismatch"));
++            return false;
++        }
++    }
++    if (static_cast<quint8>(db.at(dbLen - sLen - 1)) != 0x01) {
++        setError(error, QStringLiteral("PSS verify separator mismatch"));
++        return false;
++    }
++    const QByteArray salt = db.right(sLen);
++    const QByteArray expectedH = sha256(QByteArray(8, '\0') + sha256(message) + salt);
++    if (expectedH != h) {
++        setError(error, QStringLiteral("PSS verify hash mismatch"));
++        return false;
++    }
++    return true;
++}
++
++bool generateConstrainedKey(const BnApi &api, BN_CTX *ctx,
++                            int fixed_off, const QByteArray &fixed_bytes,
++                            Big *modulus_out, Big *private_out,
++                            QByteArray *modulus_bytes_out, QString *error)
++{
++    const int fixed_len = fixed_bytes.size();
++    const int low_len = 256 - fixed_off - fixed_len;
++    if (low_len <= 0) {
++        setError(error, QStringLiteral("invalid constrained modulus region"));
++        return false;
++    }
++
++    QByteArray high = randomBytes(fixed_off);
++    if (fixed_off > 0) {
++        high[0] = static_cast<char>(static_cast<quint8>(high.at(0)) | 0x80);
++    }
++    const QByteArray n0_bytes = high + fixed_bytes + QByteArray(low_len, '\0');
++    Big n0 = bigFromBytes(api, n0_bytes);
++    if (!n0.valid() || api.BN_num_bits(n0.get()) != 2048) {
++        setError(error, QStringLiteral("constrained modulus template is not 2048-bit"));
++        return false;
++    }
++
++    Big one = bigFromWord(api, 1);
++    Big n1(api, api.BN_dup(n0.get()));
++    Big lift(api, api.BN_new());
++    if (!one.valid() || !n1.valid() || !lift.valid() ||
++            !api.BN_lshift(lift.get(), one.get(), low_len * 8) ||
++            !api.BN_add(n1.get(), n0.get(), lift.get())) {
++        setError(error, QStringLiteral("constrained modulus interval setup failed"));
++        return false;
++    }
++    Big n1_minus_one(api, api.BN_dup(n1.get()));
++    if (!n1_minus_one.valid()) {
++        setError(error, QStringLiteral("BN_dup failed"));
++        return false;
++    }
++    api.BN_sub_word(n1_minus_one.get(), 1UL);
++
++    Big sqrt_n(api, api.BN_new());
++    if (!sqrt_n.valid() || !integerSqrt(api, ctx, n0.get(), &sqrt_n, error)) {
++        return false;
++    }
++    const QByteArray p_offset = randomBytes(8);
++    Big p_offset_bn = bigFromBytes(api, p_offset);
++    Big p_start(api, api.BN_new());
++    if (!p_offset_bn.valid() || !p_start.valid() ||
++            !api.BN_add(p_start.get(), sqrt_n.get(), p_offset_bn.get())) {
++        setError(error, QStringLiteral("prime p start setup failed"));
++        return false;
++    }
++    Big p(api, api.BN_new());
++    if (!p.valid() || !findPrimeFrom(api, ctx, p_start, nullptr, &p, error)) {
++        return false;
++    }
++    if (api.BN_num_bits(p.get()) != 1024) {
++        setError(error, QStringLiteral("prime p is not 1024-bit"));
++        return false;
++    }
++
++    Big q_lo(api, api.BN_new());
++    Big remainder(api, api.BN_new());
++    Big q_hi(api, api.BN_new());
++    if (!q_lo.valid() || !remainder.valid() || !q_hi.valid() ||
++            !api.BN_div(q_lo.get(), remainder.get(), n0.get(), p.get(), ctx)) {
++        setError(error, QStringLiteral("q_lo division failed"));
++        return false;
++    }
++    if (api.BN_num_bits(remainder.get()) != 0) {
++        // ceil(N0 / p)
++        if (!api.BN_add_word(q_lo.get(), 1UL)) {
++            setError(error, QStringLiteral("q_lo ceil adjustment failed"));
++            return false;
++        }
++    }
++    if (!api.BN_div(q_hi.get(), remainder.get(), n1_minus_one.get(), p.get(), ctx)) {
++        setError(error, QStringLiteral("q_hi division failed"));
++        return false;
++    }
++
++    Big pow1023(api, api.BN_new());
++    Big max1024(api, api.BN_new());
++    if (!pow1023.valid() || !max1024.valid() ||
++            !api.BN_lshift(pow1023.get(), one.get(), 1023) ||
++            !api.BN_lshift(max1024.get(), one.get(), 1024)) {
++        setError(error, QStringLiteral("q bounds setup failed"));
++        return false;
++    }
++    api.BN_sub_word(max1024.get(), 1UL);
++
++    Big lo(api, api.BN_new());
++    Big hi(api, api.BN_new());
++    if (!lo.valid() || !hi.valid()) {
++        setError(error, QStringLiteral("q bounds alloc failed"));
++        return false;
++    }
++    api.BN_copy(lo.get(), api.BN_cmp(q_lo.get(), pow1023.get()) < 0
++                ? pow1023.get() : q_lo.get());
++    api.BN_copy(hi.get(), api.BN_cmp(q_hi.get(), max1024.get()) > 0
++                ? max1024.get() : q_hi.get());
++    if (api.BN_cmp(lo.get(), hi.get()) > 0) {
++        setError(error, QStringLiteral("constrained q interval is empty"));
++        return false;
++    }
++
++    const QByteArray q_offset = randomBytes(16);
++    Big q_offset_bn = bigFromBytes(api, q_offset);
++    Big q_start(api, api.BN_new());
++    if (!q_offset_bn.valid() || !q_start.valid() ||
++            !api.BN_add(q_start.get(), lo.get(), q_offset_bn.get())) {
++        setError(error, QStringLiteral("q start setup failed"));
++        return false;
++    }
++    if (api.BN_cmp(q_start.get(), hi.get()) > 0) {
++        api.BN_copy(q_start.get(), lo.get());
++    }
++    Big q(api, api.BN_new());
++    if (!q.valid()) {
++        setError(error, QStringLiteral("q alloc failed"));
++        return false;
++    }
++    QString first_error;
++    if (!findPrimeFrom(api, ctx, q_start, &hi, &q, &first_error)) {
++        q.reset(api.BN_new());
++        if (!q.valid()) {
++            setError(error, QStringLiteral("q alloc failed"));
++            return false;
++        }
++        api.BN_copy(q_start.get(), lo.get());
++        if (!findPrimeFrom(api, ctx, q_start, &hi, &q, error)) {
++            return false;
++        }
++    }
++    if (api.BN_cmp(p.get(), q.get()) == 0) {
++        setError(error, QStringLiteral("generated p and q are equal"));
++        return false;
++    }
++
++    Big modulus(api, api.BN_new());
++    if (!modulus.valid() || !api.BN_mul(modulus.get(), p.get(), q.get(), ctx) ||
++            api.BN_num_bits(modulus.get()) != 2048) {
++        setError(error, QStringLiteral("constrained modulus multiplication failed"));
++        return false;
++    }
++    QByteArray modulus_bytes;
++    if (!bigToFixedBytes(api, modulus.get(), 256, &modulus_bytes, error)) {
++        return false;
++    }
++    if (modulus_bytes.mid(fixed_off, fixed_len) != fixed_bytes) {
++        setError(error, QStringLiteral("generated modulus does not preserve fixed bytes"));
++        return false;
++    }
++
++    Big p1(api, api.BN_dup(p.get()));
++    Big q1(api, api.BN_dup(q.get()));
++    Big gcd(api, api.BN_new());
++    Big product(api, api.BN_new());
++    Big lcm(api, api.BN_new());
++    Big rem(api, api.BN_new());
++    Big exponent = bigFromWord(api, kRsaExponent);
++    Big private_exp(api, api.BN_new());
++    if (!p1.valid() || !q1.valid() || !gcd.valid() || !product.valid() ||
++            !lcm.valid() || !rem.valid() || !exponent.valid() || !private_exp.valid()) {
++        setError(error, QStringLiteral("RSA private exponent setup failed"));
++        return false;
++    }
++    api.BN_sub_word(p1.get(), 1UL);
++    api.BN_sub_word(q1.get(), 1UL);
++    if (!api.BN_gcd(gcd.get(), p1.get(), q1.get(), ctx) ||
++            !api.BN_mul(product.get(), p1.get(), q1.get(), ctx) ||
++            !api.BN_div(lcm.get(), rem.get(), product.get(), gcd.get(), ctx)) {
++        setError(error, QStringLiteral("RSA lcm computation failed"));
++        return false;
++    }
++    if (!api.BN_mod_inverse(private_exp.get(), exponent.get(), lcm.get(), ctx)) {
++        setError(error, QStringLiteral("RSA private exponent is not invertible"));
++        return false;
++    }
++
++    modulus_out->reset(modulus.release());
++    private_out->reset(private_exp.release());
++    *modulus_bytes_out = modulus_bytes;
++    return true;
++}
++
++} // namespace
++
++BootromScanResult SocIdTargetMinter::scanBootrom(const QByteArray &bootrom)
++{
++    BootromScanResult scan;
++    scan.mmm_magic = containsBytes(bootrom, "MMM", 3);
++    static const char sel5_sub5[] = {
++        static_cast<char>(0xA0), static_cast<char>(0xF5), static_cast<char>(0xA0),
++        static_cast<char>(0x61), 0x2C, 0x39
++    };
++    scan.sel5_parser_sub5 = containsBytes(bootrom, sel5_sub5, sizeof(sel5_sub5));
++    scan.sel5_parser_sub7 = containsParserSub7(bootrom);
++    scan.sel5_verifier_sub7 = containsVerifierSub7(bootrom);
++    static const char bit7_keyrec[] = {
++        static_cast<char>(0x47), static_cast<char>(0xF2), 0x6F, 0x04
++    };
++    static const char gate_707b[] = {
++        static_cast<char>(0x47), static_cast<char>(0xF2), 0x7B, 0x04
++    };
++    static const char sentinel_a[] = {
++        0x66, 0x55, 0x66, 0x55
++    };
++    static const char sentinel_b[] = {
++        0x55, 0x66, 0x55, 0x66
++    };
++    scan.block4_bit7_rom_keyrec = containsBytes(bootrom, bit7_keyrec, sizeof(bit7_keyrec));
++    scan.fuse_gate_707b = containsBytes(bootrom, gate_707b, sizeof(gate_707b));
++    scan.sentinel_both = containsBytes(bootrom, sentinel_a, sizeof(sentinel_a)) &&
++            containsBytes(bootrom, sentinel_b, sizeof(sentinel_b));
++    scan.candidate_selector5_sub7 = scan.mmm_magic && scan.sel5_parser_sub7 &&
++            scan.sel5_verifier_sub7 && scan.block4_bit7_rom_keyrec;
++    findKeyTable(bootrom, &scan.key_table_base, &scan.key_slots);
++    return scan;
++}
++
++bool SocIdTargetMinter::validateRomSlot(const QByteArray &slot, QString *error)
++{
++    if (slot.size() != kRomSlotSize) {
++        setError(error, QStringLiteral("ROM key slot is %1 bytes, expected 0x20c")
++                 .arg(slot.size()));
++        return false;
++    }
++    if (readLe32(slot, 0) != 2 || readLe32(slot, 4) != 0x80) {
++        setError(error, QStringLiteral("unexpected ROM slot header type=%1 len=%2")
++                 .arg(readLe32(slot, 0)).arg(readLe32(slot, 4)));
++        return false;
++    }
++    if (static_cast<quint8>(slot.at(0xC)) != 1 ||
++            static_cast<quint8>(slot.at(0xD)) != 0 ||
++            static_cast<quint8>(slot.at(0xE)) != 1 ||
++            static_cast<quint8>(slot.at(0xF)) != 0) {
++        setError(error, QStringLiteral("unexpected ROM slot exponent bytes"));
++        return false;
++    }
++    return true;
++}
++
++QByteArray SocIdTargetMinter::swapRomModulus(const QByteArray &slot)
++{
++    if (slot.size() != kRomSlotSize) {
++        return QByteArray();
++    }
++    QByteArray swapped(0x100, '\0');
++    for (int i = 0; i < 0x100; i += 2) {
++        swapped[i] = slot.at(0x10C + i + 1);
++        swapped[i + 1] = slot.at(0x10C + i);
++    }
++    return swapped;
++}
++
++bool SocIdTargetMinter::templateEmbedsRomSlot(const QByteArray &template_blob,
++                                              const QByteArray &target_slot)
++{
++    if (template_blob.size() != kPackageSize || target_slot.size() != kRomSlotSize) {
++        return false;
++    }
++    if (!validateRomSlot(target_slot)) {
++        return false;
++    }
++    const quint32 slot_type = readLe32(target_slot, 0);
++    const quint32 slot_len = readLe32(target_slot, 4);
++    if (template_blob.mid(0x1C4, 8) !=
++            readLe32Bytes(slot_type * 2) + readLe32Bytes(slot_len * 2)) {
++        return false;
++    }
++    if (template_blob.mid(0x1D0, 4) != QByteArray::fromHex("00010001")) {
++        return false;
++    }
++    return template_blob.mid(0x2D0, 0x100) == swapRomModulus(target_slot);
++}
++
++bool SocIdTargetMinter::mintPackage(const QByteArray &template_blob,
++                                    const QByteArray &target_slot,
++                                    const QByteArray &soc_id,
++                                    QByteArray *out_package,
++                                    QString *error)
++{
++    if (template_blob.size() != kPackageSize) {
++        setError(error, QStringLiteral("template size is %1, expected 0xB00")
++                 .arg(template_blob.size()));
++        return false;
++    }
++    if (soc_id.size() != kTokenLength) {
++        setError(error, QStringLiteral("SoC ID is %1 bytes, expected 32")
++                 .arg(soc_id.size()));
++        return false;
++    }
++    if (!validateRomSlot(target_slot, error)) {
++        return false;
++    }
++    const quint32 slot_type = readLe32(target_slot, 0);
++    const quint32 slot_len = readLe32(target_slot, 4);
++
++    QByteArray b = template_blob;
++    if (b.mid(0x1B4, 4) != QByteArray::fromHex("58f391e2")) {
++        setError(error, QStringLiteral("missing 0x1b4 type-1 TLV magic"));
++        return false;
++    }
++    if (readLe16(b, 0x1BC) != 0x52C ||
++            ((readLe32(b, 0x1C0) >> 16) & 0xF) != 1) {
++        setError(error, QStringLiteral("unexpected 0x1b4 TLV size/type"));
++        return false;
++    }
++    if (b.mid(0x1C4, 8) != readLe32Bytes(slot_type * 2) + readLe32Bytes(slot_len * 2)) {
++        setError(error, QStringLiteral("unexpected overlapping fake keyrec header"));
++        return false;
++    }
++    if (b.mid(0x1D0, 4) != QByteArray::fromHex("00010001")) {
++        setError(error, QStringLiteral("unexpected overlapping fake keyrec exponent"));
++        return false;
++    }
++    if (b.mid(0x6E0, 4) != QByteArray::fromHex("58f391e2") ||
++            readLe16(b, 0x6E8) != 0x350 ||
++            ((readLe32(b, 0x6EC) >> 16) & 0xF) != 3) {
++        setError(error, QStringLiteral("unexpected 0x6e0 type-3 TLV header"));
++        return false;
++    }
++
++    const QByteArray swapped = swapRomModulus(target_slot);
++    b.replace(0x2D0, 0xC8, swapped.left(0xC8));
++
++    const QByteArray k1_fixed = b.mid(0x1B4, 0x20);
++    const QByteArray k2_fixed = swapped.mid(0xC8, 0x38);
++    const QByteArray k3_fixed = b.mid(0x6E0, 0x10);
++
++    BnApi api;
++    if (!api.load(error)) {
++        return false;
++    }
++    BnCtx ctx(api);
++    if (!ctx.valid()) {
++        setError(error, QStringLiteral("BN_CTX_new failed"));
++        return false;
++    }
++
++    Big n1(api, api.BN_new());
++    Big d1(api, api.BN_new());
++    Big n2(api, api.BN_new());
++    Big d2(api, api.BN_new());
++    Big n3(api, api.BN_new());
++    Big d3(api, api.BN_new());
++    QByteArray mod1, mod2, mod3;
++    if (!n1.valid() || !d1.valid() || !n2.valid() || !d2.valid() ||
++            !n3.valid() || !d3.valid()) {
++        setError(error, QStringLiteral("RSA modulus allocation failed"));
++        return false;
++    }
++    if (!generateConstrainedKey(api, ctx.get(), 0x28, k1_fixed,
++                                &n1, &d1, &mod1, error) ||
++            !generateConstrainedKey(api, ctx.get(), 0x00, k2_fixed,
++                                    &n2, &d2, &mod2, error) ||
++            !generateConstrainedKey(api, ctx.get(), 0x28, k3_fixed,
++                                    &n3, &d3, &mod3, error)) {
++        return false;
++    }
++
++    b.replace(0x18C, 0x100, mod1);
++    b.replace(0x398, 0x100, mod2);
++    b.replace(0x6B8, 0x100, mod3);
++    b.replace(kTokenOffset, kTokenLength, soc_id);
++
++    const QByteArray body = b;
++    QByteArray sig1, sig2, sig3;
++    if (!pssSign(api, ctx.get(), body.mid(0x70, 0x42C), n1.get(), d1.get(),
++                 randomBytes(32), &sig1, error) ||
++            !pssSign(api, ctx.get(), body.mid(0x59C, 0x250), n2.get(), d2.get(),
++                     randomBytes(32), &sig2, error) ||
++            !pssSign(api, ctx.get(), body.mid(0x8EC, 0x44), n3.get(), d3.get(),
++                     randomBytes(32), &sig3, error)) {
++        return false;
++    }
++    b.replace(0x49C, 0x100, sig1);
++    b.replace(0x7EC, 0x100, sig2);
++    b.replace(0x930, 0x100, sig3);
++
++    if (b.mid(kTokenOffset, kTokenLength) != soc_id) {
++        setError(error, QStringLiteral("minted package token mismatch"));
++        return false;
++    }
++    if (b.mid(0x7CC, 0x20) != sha256(b.left(0x6C))) {
++        setError(error, QStringLiteral("minted package main hash pin mismatch"));
++        return false;
++    }
++    if (!pssVerify(api, ctx.get(), b.mid(0x70, 0x42C), b.mid(0x49C, 0x100),
++                   n1.get(), error) ||
++            !pssVerify(api, ctx.get(), b.mid(0x59C, 0x250), b.mid(0x7EC, 0x100),
++                       n2.get(), error) ||
++            !pssVerify(api, ctx.get(), b.mid(0x8EC, 0x44), b.mid(0x930, 0x100),
++                       n3.get(), error)) {
++        return false;
++    }
++    *out_package = b;
++    return true;
++}
++
++QByteArray SocIdTargetMinter::knownCandidateSlotA0()
++{
++    static const char *kSlotHex =
++            "0200000080000000fda27f0001000100e20523a0cab1913eefca39165ac90824"
++            "1577a03e51064fb19dc35b9fe7c61727f45c022f504491a896bc1639b5c20df1"
++            "4f607e361b5f9fe69ad5c0ca3fb61a8473251f37e82305fa2b6ab4f9e92d38c5"
++            "513d9b9d43d4217223db684df73d8d6ebb3e8a42dac6c93e4ca27d13d10f2b63"
++            "048868bfc3d6f7fb47795b3638ce8d029748e53ec29debbd5fdd93fd9e091c3f"
++            "789e1f38edf7b5e6b7655c9d9bd97c48c4ec518ee2cfb9dbd03b2251806883b3"
++            "d85573e21d16258689377184e84385112135a16499f9a211603b0ae48791b2ff"
++            "805270b78f479078cde89ec680ddc34e6fdaeb7e76767345b22d678cce6cbe2e"
++            "f4a95599bc05697130480ea22fc06dcf8d682eb3467477777fecdb704fc4de81"
++            "c79fe9ce79914890b871538100b39288e50b3c6112a3fa9a65a23622128644e9"
++            "8572388a8726171ee37456d9b484698152233cd1dcbad0e38f52edc5497dda9c"
++            "9e5d66b8e7b6f8ee39209f79401d0a9ffe94de60beec9ec33fe64998038ecf39"
++            "375c7a48fcf8d7c4c0698905642c10d2147ea34d3fcac7db438b3fbc6f8e3ef8"
++            "4e69dc247322d5449e9c3e52c6392eeafab56b2cfb0624e938202674851bb740"
++            "cbc1d69be7a0601c377f6150f20ec3b63a17bd97a992455130035df52818c7e8"
++            "a05cc49eb25007523fa178162509ca5b173acbf03f92b2cba12406e31a0670b8"
++            "a30f4931726a06bd9a56abf5";
++    return QByteArray::fromHex(kSlotHex);
++}
++
++bool SocIdTargetMinter::isKnownSupportedHwcode(quint16 hwcode,
++                                               QString *name,
++                                               bool *live_verified)
++{
++    static const SupportedTarget kTargets[] = {
++        {0x1208, "MT6789/MT8781V", true},
++        {0x0996, "MT6853", false},
++        {0x1129, "MT6855", false},
++        {0x0959, "MT6877", false},
++        {0x0950, "MT6893", false},
++        {0x1172, "MT6895", false},
++    };
++    for (const SupportedTarget &target : kTargets) {
++        if (target.hwcode == hwcode) {
++            if (name) {
++                *name = QString::fromLatin1(target.name);
++            }
++            if (live_verified) {
++                *live_verified = target.live_verified;
++            }
++            return true;
++        }
++    }
++    if (name) {
++        name->clear();
++    }
++    if (live_verified) {
++        *live_verified = false;
++    }
++    return false;
++}
++
++QString SocIdTargetMinter::describeUnsupportedHwcode(quint16 hwcode)
++{
++    return QStringLiteral(
++            "SPFlash cannot mint a target-specific cert package for this device "
++            "(hwcode=0x%1): hwcode is not in the known selector-5 subtype-7 candidate "
++            "table and BROM 0xD1 reads of BootROM memory are denied pre-SLA (status 0x1d08), "
++            "so live BootROM parser/layout/key material cannot be read. No 0xE0 was sent. "
++            "Supply a cert manually in Security Mode > Certification File.")
++            .arg(hwcode, 4, 16, QLatin1Char('0'));
++}
++
++QString SocIdTargetMinter::describeUnsupportedBootrom(const BootromScanResult &scan,
++                                                      quint16 hwcode)
++{
++    QStringList missing;
++    if (!scan.mmm_magic) {
++        missing << QStringLiteral("MMM parser magic");
++    }
++    if (!scan.sel5_parser_sub7) {
++        missing << QStringLiteral("selector-5 subtype-7 parser");
++    }
++    if (!scan.sel5_verifier_sub7) {
++        missing << QStringLiteral("selector-5 subtype-7 verifier dispatch");
++    }
++    if (!scan.block4_bit7_rom_keyrec) {
++        missing << QStringLiteral("block4 bit7 ROM-keyrec branch");
++    }
++    if (!scan.fuse_gate_707b) {
++        missing << QStringLiteral("0x707b fuse gate");
++    }
++    if (scan.key_table_base < 0) {
++        missing << QStringLiteral("0x20c-stride ROM key table");
++    }
++    return QStringLiteral(
++            "SPFlash cannot mint a target-specific cert package for this device "
++            "(hwcode=0x%1): target BootROM lacks %2. No 0xE0 was sent. Supply a cert "
++            "manually in Security Mode > Certification File.")
++            .arg(hwcode, 4, 16, QLatin1Char('0'))
++            .arg(missing.isEmpty() ? QStringLiteral("required selector-5 subtype-7 layout")
++                                   : missing.join(QStringLiteral(", ")));
++}
+diff --git a/Conn/SocIdTargetMinter.h b/Conn/SocIdTargetMinter.h
+new file mode 100644
+index 0000000..c7a4fb0
+--- /dev/null
++++ b/Conn/SocIdTargetMinter.h
+@@ -0,0 +1,68 @@
++﻿#ifndef SOCIDTARGETMINTER_H
++#define SOCIDTARGETMINTER_H
++
++#include <QByteArray>
++#include <QString>
++#include <QtGlobal>
++
++struct BootromScanResult
++{
++    bool mmm_magic = false;
++    bool sel5_parser_sub5 = false;
++    bool sel5_parser_sub7 = false;
++    bool sel5_verifier_sub7 = false;
++    bool block4_bit7_rom_keyrec = false;
++    bool fuse_gate_707b = false;
++    bool sentinel_both = false;
++    bool candidate_selector5_sub7 = false;
++    int key_table_base = -1;
++    int key_slots = 0;
++};
++
++class SocIdTargetMinter
++{
++public:
++    struct SupportedTarget {
++        quint16 hwcode;
++        const char *name;
++        bool live_verified;
++    };
++
++    static BootromScanResult scanBootrom(const QByteArray &bootrom);
++
++    static bool validateRomSlot(const QByteArray &slot, QString *error = nullptr);
++
++    static QByteArray swapRomModulus(const QByteArray &slot);
++
++    // True when the template already carries the exact target ROM slot A0
++    // bytes at the overlapping fake keyrec (0x1c4 header/exp and 0x2d0..0x3d0
++    // limb-swapped modulus). Then a token-only patch is layout-equivalent to
++    // minting; otherwise mintPackage() rewrites slot-derived bytes and signs.
++    static bool templateEmbedsRomSlot(const QByteArray &template_blob,
++                                      const QByteArray &target_slot);
++
++    // All six selector-5/subtype-7 candidate BootROMs in the local matrix
++    // (MT6789/MT6853/MT6855/MT6877/MT6893/MT6895) carry the same slot A0 RSA
++    // public modulus. BROM 0xD1 reads of ROM are denied pre-SLA (0x1d08), so the
++    // automatic fallback uses this vetted common slot A0 rather than a live
++    // BootROM read. MT6789 is the only live-proven target; the other five are
++    // static candidates.
++    static QByteArray knownCandidateSlotA0();
++
++    static bool isKnownSupportedHwcode(quint16 hwcode,
++                                       QString *name = nullptr,
++                                       bool *live_verified = nullptr);
++
++    static bool mintPackage(const QByteArray &template_blob,
++                            const QByteArray &target_slot,
++                            const QByteArray &soc_id,
++                            QByteArray *out_package,
++                            QString *error = nullptr);
++
++    static QString describeUnsupportedBootrom(const BootromScanResult &scan,
++                                              quint16 hwcode);
++
++    static QString describeUnsupportedHwcode(quint16 hwcode);
++};
++
++#endif // SOCIDTARGETMINTER_H
+diff --git a/SPFlashToolV6.pro b/SPFlashToolV6.pro
+index d48a57c..ed5cb83 100644
+--- a/SPFlashToolV6.pro
++++ b/SPFlashToolV6.pro
+@@ -60,7 +60,9 @@ SOURCES += \
+     Com/COMFinderWrapper.cpp \
+     Conn/Connection.cpp \
+     Conn/ConnectionArgs.cpp \
++    Conn/BromSocIdHook.cpp \
+     Conn/SocIdCertBuilder.cpp \
++    Conn/SocIdTargetMinter.cpp \
+     ConsoleMode/CommandLineArguments.cpp \
+     ConsoleMode/CommandSetting.cpp \
+     ConsoleMode/CommandSettingValidator.cpp \
+@@ -192,7 +194,9 @@ HEADERS += \
+     Com/COMFinderWrapper.h \
+     Conn/Connection.h \
+     Conn/ConnectionArgs.h \
++    Conn/BromSocIdHook.h \
+     Conn/SocIdCertBuilder.h \
++    Conn/SocIdTargetMinter.h \
+     ConsoleMode/CommandLineArguments.h \
+     ConsoleMode/CommandSetting.h \
+     ConsoleMode/CommandSettingValidator.h \
+diff --git a/UI/Src/MainWindow.cpp b/UI/Src/MainWindow.cpp
+index 62837cf..92e339f 100644
+--- a/UI/Src/MainWindow.cpp
++++ b/UI/Src/MainWindow.cpp
+@@ -487,7 +487,9 @@ std::shared_ptr<ConnectionArgs> MainWindow::createConnSetting(CONN_END_STAGE con
+     connArgs->set_flash_xml_file(ui->comboBox_flash_xml_file->currentText().trimmed());
+     connArgs->set_auth_file(ui->comboBox_authFilePath->currentText());
+     connArgs->set_cert_file(ui->comboBox_certFilePath->currentText());
+-    connArgs->set_soc_id(ui->lineEdit_socId->text().trimmed());
++    if (m_advance_on) {
++        connArgs->set_soc_id(ui->lineEdit_socId->text().trimmed());
++    }
+     if (ui->comboBox_daFilePath->isVisible() && !ui->comboBox_daFilePath->currentText().isEmpty()) {
+         connArgs->set_da_file(ui->comboBox_daFilePath->currentText());
+     }
+@@ -775,6 +777,8 @@ void MainWindow::setUIInitState()
+     ui->progressBar->setTextVisible(true);
+ 
+     this->setCertUIVisible(false);
++    ui->label_soid->setVisible(false);
++    ui->lineEdit_socId->setVisible(false);
+ 
+     if(ToolInfo::IsCustomerVer())
+     {
+@@ -1441,6 +1445,8 @@ void MainWindow::toggleEnableAdvanceMode()
+     ui->label_daFile->setVisible(m_advance_on);
+     ui->comboBox_daFilePath->setVisible(m_advance_on);
+     ui->pushButton_daFile->setVisible(m_advance_on);
++    ui->label_soid->setVisible(m_advance_on);
++    ui->lineEdit_socId->setVisible(m_advance_on);
+ }
+ 
+ void MainWindow::toggleBromAdapterWidget()

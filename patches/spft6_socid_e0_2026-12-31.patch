@@ -1,0 +1,688 @@
+diff --git a/Conn/Connection.cpp b/Conn/Connection.cpp
+index bbcc0e9..ee0905b 100644
+--- a/Conn/Connection.cpp
++++ b/Conn/Connection.cpp
+@@ -6,6 +6,9 @@
+ #include "../Inc/CFlashToolAPI.h"
+ #include "../Inc/error_code.h"
+ #include "ConnectionArgs.h"
++#include "SocIdCertBuilder.h"
++#include <QCryptographicHash>
++#include <QDir>
+ #include "../Cmd/ICmdCallBack.h"
+ #include "../Cmd/CmdExecutor.h"
+ #include "../Cmd/CmdWrapper.h"
+@@ -48,6 +51,8 @@ void Connection::connect()
+     assert(CONN_END_STAGE::CONN_UNKNOWN != m_conn_args->get_conn_end_strage());
+     assert(COM_PORT_TYPE::COM_PORT_UNKNOWN != m_conn_args->get_com_port_type());
+ 
++    prepare_soc_id_cert();
++
+     scan_com_port();
+     LOGI("scan device succeed, symbolic_link: %s", m_symbolic_link);
+ 
+@@ -98,22 +103,92 @@ void Connection::com_port_status_callback()
+     }
+ }
+ 
++void Connection::prepare_soc_id_cert()
++{
++    const QString soc_id_hex = m_conn_args->get_soc_id();
++    const QString soc_id_file = m_conn_args->get_soc_id_file();
++    if (soc_id_hex.isEmpty() && soc_id_file.isEmpty()) {
++        return;
++    }
++
++    QString error;
++    QByteArray soc_id;
++    if (!soc_id_file.isEmpty()) {
++        soc_id = SocIdCertBuilder::readSocIdFile(soc_id_file, &error);
++    } else {
++        soc_id = SocIdCertBuilder::parseSocIdHex(soc_id_hex, &error);
++    }
++    if (soc_id.isEmpty()) {
++        LOGE("SoC ID parse failed: %s", qPrintable(error));
++        THROW_APP_EXCEPTION(E_ERROR, error)
++    }
++
++    const QString package_path = m_conn_args->get_cert_file();
++    if (package_path.isEmpty()) {
++        const QString message = QStringLiteral(
++                "soc-id requires a 0xB00 cert package in cert-file/--cert_file");
++        LOGE("%s", qPrintable(message));
++        THROW_APP_EXCEPTION(E_ERROR, message)
++    }
++
++    const QByteArray patched = SocIdCertBuilder::patchCertPackage(package_path, soc_id, &error);
++    if (patched.isEmpty()) {
++        LOGE("cert package patch failed: %s", qPrintable(error));
++        THROW_APP_EXCEPTION(E_ERROR, error)
++    }
++
++    m_generated_cert.reset(new QTemporaryFile(
++            QDir::tempPath() + QStringLiteral("/SPFlashToolV6_socid_XXXXXX.cert")));
++    if (!m_generated_cert->open()) {
++        const QString message = QStringLiteral("cannot create temporary cert file: %1")
++                .arg(m_generated_cert->errorString());
++        LOGE("%s", qPrintable(message));
++        THROW_APP_EXCEPTION(E_ERROR, message)
++    }
++    if (m_generated_cert->write(patched) != patched.size() || !m_generated_cert->flush()) {
++        const QString message = QStringLiteral("cannot write temporary cert file: %1")
++                .arg(m_generated_cert->errorString());
++        LOGE("%s", qPrintable(message));
++        THROW_APP_EXCEPTION(E_ERROR, message)
++    }
++    m_generated_cert->close();
++
++    const QByteArray soc_id_digest = QCryptographicHash::hash(soc_id, QCryptographicHash::Sha256);
++    LOGI("generated SoC-ID-specific cert: template=%s cert=%s sha256=%s xor16=0x%04x "
++         "soc_id_sha256=%s token_offset=0xa40",
++         qPrintable(package_path),
++         qPrintable(m_generated_cert->fileName()),
++         qPrintable(SocIdCertBuilder::sha256Hex(patched)),
++         static_cast<unsigned int>(SocIdCertBuilder::xor16Le(patched)),
++         qPrintable(QString::fromLatin1(soc_id_digest.toHex())));
++}
++
+ void Connection::conn_brom()
+ {
+     callbacks_struct_t cbs;
+     m_cmd_callback->setupBromCallbackStruct(&cbs);
++    const QString cert_file = m_generated_cert
++            ? m_generated_cert->fileName()
++            : m_conn_args->get_cert_file();
+     LOGI("connect brom START, connection options: %s,\tauth file: %s,\tcert file: %s.",
+         m_conn_args->get_brom_conn_options().toStdString().c_str(),
+         m_conn_args->get_auth_file().toStdString().c_str(),
+-        m_conn_args->get_cert_file().toStdString().c_str());
++        cert_file.toStdString().c_str());
+     ZHRESULT hresult = CFlashToolAPI::cflashtool_connect_device(m_hsession,
+                                                 m_symbolic_link,
+                                                 m_conn_args->get_brom_conn_options(),
+                                                 m_conn_args->get_auth_file(),
+-                                                m_conn_args->get_cert_file(),
++                                                cert_file,
+                                                 &cbs);
+     if (FAIL(hresult)) {
+         QString error_msg = CFlashToolAPI::cflashtool_get_last_error_msg(m_hsession);
++        quint32 e0_raw_code = 0;
++        if (SocIdCertBuilder::extractE0RejectionCode(error_msg, &e0_raw_code)) {
++            const QString classification = SocIdCertBuilder::describeE0Rejection(e0_raw_code);
++            LOGE("E0 SLA device rejection: raw_code=0x%04x; %s",
++                 static_cast<unsigned int>(e0_raw_code), qPrintable(classification));
++            error_msg += QStringLiteral("\n") + classification;
++        }
+         LOGE("connect brom failed, error code: %d, error msg: %s.",
+             static_cast<int>(hresult), qPrintable(error_msg));
+         THROW_APP_EXCEPTION(static_cast<int>(hresult), error_msg)
+diff --git a/Conn/Connection.h b/Conn/Connection.h
+index bbba3e9..37d3765 100644
+--- a/Conn/Connection.h
++++ b/Conn/Connection.h
+@@ -2,6 +2,7 @@
+ #define CONNECTION_H
+ 
+ #include <memory>
++#include <QTemporaryFile>
+ 
+ #include "../Inc/CFlashToolTypes.h"
+ #include "../Inc/Flash.Mode.Struct.h"
+@@ -34,6 +35,7 @@ private:
+ #endif
+     void scan_com_port();
+     void com_port_status_callback();
++    void prepare_soc_id_cert();
+     void conn_brom();
+     ZHRESULT conn_da();
+ 
+@@ -42,6 +44,7 @@ private:
+     std::shared_ptr<ICmdCallBack> m_cmd_callback;
+     std::shared_ptr<CmdWrapper> m_conn_da_cmd_wrapper;
+     std::shared_ptr<SetRuntimeParaCmdXML> m_runtime_paramter;
++    std::unique_ptr<QTemporaryFile> m_generated_cert;
+     HSESSION m_hsession;
+ 
+     char m_symbolic_link[COM_PORT_NAME_MAX_LENGTH] = {0};
+diff --git a/Conn/ConnectionArgs.cpp b/Conn/ConnectionArgs.cpp
+index 7ad40cf..33d550f 100644
+--- a/Conn/ConnectionArgs.cpp
++++ b/Conn/ConnectionArgs.cpp
+@@ -44,6 +44,8 @@ void ConnectionArgs::loadXML(const QDomElement &xml_node)
+     parseNodeValue(m_flash_xml_file, conn_args_node, "flash-xml");
+     parseNodeValue(m_auth_file, conn_args_node, "auth-file");
+     parseNodeValue(m_cert_file, conn_args_node, "cert-file");
++    parseNodeValue(m_soc_id, conn_args_node, "soc-id", false);
++    parseNodeValue(m_soc_id_file, conn_args_node, "soc-id-file", false);
+     parseNodeValue(m_da_file, conn_args_node, "da-file", false);
+ }
+ 
+@@ -63,6 +65,12 @@ void ConnectionArgs::saveXML(QDomDocument &xml_doc, QDomElement &xml_node) const
+     this->appendChildTextNode(xml_doc, conn_args_node, "auth-file", m_auth_file);
+     this->appendChildTextNode(xml_doc, conn_args_node, "cert-file", m_cert_file);
+     this->appendChildTextNode(xml_doc, conn_args_node, "da-file", m_da_file);
++    if (!m_soc_id.isEmpty()) {
++        this->appendChildTextNode(xml_doc, conn_args_node, "soc-id", m_soc_id);
++    }
++    if (!m_soc_id_file.isEmpty()) {
++        this->appendChildTextNode(xml_doc, conn_args_node, "soc-id-file", m_soc_id_file);
++    }
+ }
+ 
+ void ConnectionArgs::parseNodeValue(QString &tag_value, const QDomElement &root_node,
+@@ -122,6 +130,16 @@ const QString &ConnectionArgs::get_cert_file() const
+     return m_cert_file;
+ }
+ 
++const QString &ConnectionArgs::get_soc_id() const
++{
++    return m_soc_id;
++}
++
++const QString &ConnectionArgs::get_soc_id_file() const
++{
++    return m_soc_id_file;
++}
++
+ QString ConnectionArgs::get_brom_conn_options() const
+ {
+     if (m_com_port_type == COM_PORT_TYPE::COM_PORT_UART) {
+@@ -177,6 +195,16 @@ void ConnectionArgs::set_cert_file(const QString &cert_file)
+     this->m_cert_file = cert_file;
+ }
+ 
++void ConnectionArgs::set_soc_id(const QString &soc_id)
++{
++    this->m_soc_id = soc_id;
++}
++
++void ConnectionArgs::set_soc_id_file(const QString &soc_id_file)
++{
++    this->m_soc_id_file = soc_id_file;
++}
++
+ void ConnectionArgs::set_da_file(const QString &da_file)
+ {
+     m_da_file = da_file;
+diff --git a/Conn/ConnectionArgs.h b/Conn/ConnectionArgs.h
+index 88b58f8..ccd3eb2 100644
+--- a/Conn/ConnectionArgs.h
++++ b/Conn/ConnectionArgs.h
+@@ -18,6 +18,8 @@ public:
+     QString get_conn_flash_xml_file() const;
+     const QString &get_auth_file() const;
+     const QString &get_cert_file() const;
++    const QString &get_soc_id() const;
++    const QString &get_soc_id_file() const;
+     QString get_brom_conn_options() const;
+     QString get_flash_mode() const;
+     QString get_com_port_clue() const;
+@@ -27,6 +29,8 @@ public:
+     void set_flash_xml_file(const QString &flash_xml_file);
+     void set_auth_file(const QString &auth_file);
+     void set_cert_file(const QString &cert_file);
++    void set_soc_id(const QString &soc_id);
++    void set_soc_id_file(const QString &soc_id_file);
+     void set_da_file(const QString &da_file);
+     void set_com_port_type(COM_PORT_TYPE com_port_type);
+     void set_baud_rate(const QString &baud_rate);
+@@ -44,6 +48,8 @@ private:
+     QString m_flash_xml_file;
+     QString m_auth_file;
+     QString m_cert_file;
++    QString m_soc_id;
++    QString m_soc_id_file;
+     QString m_da_file;
+     COM_PORT_TYPE m_com_port_type;
+     QString m_com_port_name;
+diff --git b/Conn/SocIdCertBuilder.cpp b/Conn/SocIdCertBuilder.cpp
+new file mode 100644
+index 0000000..f7fd846
+--- /dev/null
++++ b/Conn/SocIdCertBuilder.cpp
+@@ -0,0 +1,234 @@
++#include "SocIdCertBuilder.h"
++
++#include <QCryptographicHash>
++#include <QFile>
++#include <QRegularExpression>
++
++namespace {
++
++const int kPackageSize = 0xB00;
++const int kTokenOffset = 0xA40;
++const int kTokenLength = 0x20;
++const int kHeaderSize = 0x6C;
++
++quint16 readLe16(const QByteArray &data, int offset)
++{
++    return static_cast<quint16>(static_cast<quint8>(data.at(offset))) |
++            (static_cast<quint16>(static_cast<quint8>(data.at(offset + 1))) << 8);
++}
++
++quint32 readLe32(const QByteArray &data, int offset)
++{
++    return static_cast<quint32>(static_cast<quint8>(data.at(offset))) |
++            (static_cast<quint32>(static_cast<quint8>(data.at(offset + 1))) << 8) |
++            (static_cast<quint32>(static_cast<quint8>(data.at(offset + 2))) << 16) |
++            (static_cast<quint32>(static_cast<quint8>(data.at(offset + 3))) << 24);
++}
++
++bool isHexDigit(QChar ch)
++{
++    const ushort c = ch.unicode();
++    return (c >= '0' && c <= '9') ||
++            (c >= 'a' && c <= 'f') ||
++            (c >= 'A' && c <= 'F');
++}
++
++} // namespace
++
++void SocIdCertBuilder::setError(QString *error, const QString &message)
++{
++    if (error) {
++        *error = message;
++    }
++}
++
++QByteArray SocIdCertBuilder::parseSocIdHex(const QString &text, QString *error)
++{
++    QString input = text.trimmed();
++    if (input.startsWith(QStringLiteral("0x"), Qt::CaseInsensitive)) {
++        input.remove(0, 2);
++    }
++
++    QString compact;
++    compact.reserve(input.size());
++    for (int i = 0; i < input.size(); ++i) {
++        const QChar ch = input.at(i);
++        if (ch.isSpace() || ch.unicode() == ':' || ch.unicode() == '-') {
++            continue;
++        }
++        if (!isHexDigit(ch)) {
++            setError(error, QStringLiteral("SoC ID contains non-hex character '%1'").arg(ch));
++            return QByteArray();
++        }
++        compact.append(ch);
++    }
++
++    if (compact.size() != 64) {
++        setError(error, QStringLiteral("SoC ID must contain exactly 64 hex characters (32 bytes), got %1")
++                 .arg(compact.size()));
++        return QByteArray();
++    }
++    return QByteArray::fromHex(compact.toLatin1());
++}
++
++QByteArray SocIdCertBuilder::readSocIdFile(const QString &path, QString *error)
++{
++    QFile file(path);
++    if (!file.open(QIODevice::ReadOnly)) {
++        setError(error, QStringLiteral("cannot open SoC ID file '%1': %2")
++                 .arg(path, file.errorString()));
++        return QByteArray();
++    }
++    const QByteArray raw = file.readAll();
++    if (raw.size() == 32) {
++        return raw;
++    }
++    return parseSocIdHex(QString::fromLatin1(raw), error);
++}
++
++QByteArray SocIdCertBuilder::patchCertPackage(const QString &package_path,
++                                              const QByteArray &soc_id,
++                                              QString *error)
++{
++    if (soc_id.size() != kTokenLength) {
++        setError(error, QStringLiteral("SoC ID is %1 bytes, expected 32").arg(soc_id.size()));
++        return QByteArray();
++    }
++
++    QFile file(package_path);
++    if (!file.open(QIODevice::ReadOnly)) {
++        setError(error, QStringLiteral("cannot open cert package '%1': %2")
++                 .arg(package_path, file.errorString()));
++        return QByteArray();
++    }
++    QByteArray blob = file.readAll();
++    file.close();
++
++    if (blob.size() != kPackageSize) {
++        setError(error, QStringLiteral("cert package size is %1, expected 0xB00 (%2)")
++                 .arg(blob.size()).arg(kPackageSize));
++        return QByteArray();
++    }
++    if (readLe16(blob, 0x18) != 5 ||
++            static_cast<quint8>(blob.at(0x1B)) != 5 ||
++            readLe32(blob, 0x20) != static_cast<quint32>(kPackageSize) ||
++            readLe32(blob, 0x2C) != static_cast<quint32>(kPackageSize - kHeaderSize) ||
++            static_cast<quint8>(blob.at(kHeaderSize)) != 7 ||
++            readLe32(blob, 0x34) != 0xC2610000u ||
++            readLe32(blob, 0x68) != 0x81u) {
++        setError(error, QStringLiteral("cert package layout is not yunluo 0xB00 selector-5 subtype-7"));
++        return QByteArray();
++    }
++
++    const QByteArray expectedPin = QCryptographicHash::hash(blob.left(kHeaderSize),
++                                                            QCryptographicHash::Sha256);
++    if (blob.mid(0x7CC, 0x20) != expectedPin) {
++        setError(error, QStringLiteral("cert package main hash pin mismatch at 0x7cc"));
++        return QByteArray();
++    }
++
++    const int expected_types[4] = {1, 1, 3, 4};
++    int offset = kHeaderSize + 4;
++    int last_offset = 0;
++    for (int i = 0; i < 4; ++i) {
++        if (offset + 0x10 > blob.size() || readLe32(blob, offset) != 0xE291F358u) {
++            setError(error, QStringLiteral("cert package bad TLV magic at 0x%1")
++                     .arg(offset, 0, 16));
++            return QByteArray();
++        }
++        const int entry_size = readLe16(blob, offset + 8);
++        const int entry_type = static_cast<int>((readLe32(blob, offset + 0xC) >> 16) & 0xF);
++        if (entry_size <= 0 || offset + entry_size > blob.size() ||
++                entry_type != expected_types[i]) {
++            setError(error, QStringLiteral("cert package bad TLV at 0x%1: type=%2 size=0x%3")
++                     .arg(offset, 0, 16).arg(entry_type).arg(entry_size, 0, 16));
++            return QByteArray();
++        }
++        last_offset = offset;
++        offset += entry_size;
++    }
++    if (last_offset + 0x10 != kTokenOffset) {
++        setError(error, QStringLiteral("cert package token offset is 0x%1, expected 0xa40")
++                 .arg(last_offset + 0x10, 0, 16));
++        return QByteArray();
++    }
++    for (int i = 0x8FC; i < 0x91C; ++i) {
++        if (blob.at(i) != '\0') {
++            setError(error, QStringLiteral("cert package fixed nodeC token at 0x8fc is not zero"));
++            return QByteArray();
++        }
++    }
++
++    blob.replace(kTokenOffset, kTokenLength, soc_id);
++    return blob;
++}
++
++QString SocIdCertBuilder::sha256Hex(const QByteArray &data)
++{
++    return QString::fromLatin1(QCryptographicHash::hash(data, QCryptographicHash::Sha256).toHex());
++}
++
++quint16 SocIdCertBuilder::xor16Le(const QByteArray &data)
++{
++    quint16 value = 0;
++    const int even = data.size() & ~1;
++    for (int i = 0; i < even; i += 2) {
++        value ^= readLe16(data, i);
++    }
++    if (data.size() & 1) {
++        value ^= static_cast<quint8>(data.at(data.size() - 1));
++    }
++    return value;
++}
++
++bool SocIdCertBuilder::extractE0RejectionCode(const QString &error_msg, quint32 *raw_code)
++{
++    if (!raw_code) {
++        return false;
++    }
++    QRegularExpression re(QStringLiteral(
++            "BROM_SCMD_SEND_CERT\\s+error\\.\\s*code\\s+0x([0-9A-Fa-f]+)"),
++            QRegularExpression::CaseInsensitiveOption);
++    const QRegularExpressionMatch match = re.match(error_msg);
++    if (!match.hasMatch()) {
++        return false;
++    }
++    bool ok = false;
++    const uint value = match.captured(1).toUInt(&ok, 16);
++    if (!ok) {
++        return false;
++    }
++    *raw_code = static_cast<quint32>(value);
++    return true;
++}
++
++QString SocIdCertBuilder::describeE0Rejection(quint32 raw_code)
++{
++    switch (raw_code) {
++    case 0x7011:
++        return QStringLiteral(
++                "E0 rejection 0x7011: trailing SoC_ID token mismatch; the package key/signature "
++                "path passed up to the token compare, so only the 32-byte token is wrong for this "
++                "cert package. Regenerate it from this exact device's raw 0xE7 SoC_ID and retry in "
++                "a fresh BROM session.");
++    case 0x700e:
++        return QStringLiteral(
++                "E0 rejection 0x700e: package verifier/PSS policy rejected this cert chain on this "
++                "BootROM. A SoC_ID-only token patch is not enough; mint a target-specific package "
++                "from this target's BootROM (ROM slot A0 + fresh constrained K1/K2/K3 + PSS), then "
++                "set the token.");
++    case 0x700f:
++        return QStringLiteral(
++                "E0 rejection 0x700f: upload size rejected (expected exactly 0xB00 bytes). This is "
++                "a malformed or wrong cert package, not a token mismatch.");
++    case 0x7014:
++        return QStringLiteral(
++                "E0 rejection 0x7014: selector rejected by this BootROM. A token-only retry cannot "
++                "fix this; use a target-specific minted package/selector accepted by this BootROM.");
++    default:
++        return QStringLiteral(
++                "E0 rejection 0x%1: unmapped raw device code; surfaced unchanged. Do not assume "
++                "token-only vs target-mint without further evidence.")
++                .arg(raw_code, 0, 16);
++    }
++}
+diff --git b/Conn/SocIdCertBuilder.h b/Conn/SocIdCertBuilder.h
+new file mode 100644
+index 0000000..b7e692a
+--- /dev/null
++++ b/Conn/SocIdCertBuilder.h
+@@ -0,0 +1,27 @@
++#ifndef SOCIDCERTBUILDER_H
++#define SOCIDCERTBUILDER_H
++
++#include <QByteArray>
++#include <QString>
++#include <QtGlobal>
++
++class SocIdCertBuilder
++{
++public:
++    static QByteArray parseSocIdHex(const QString &text, QString *error = nullptr);
++    static QByteArray readSocIdFile(const QString &path, QString *error = nullptr);
++    static QByteArray patchCertPackage(const QString &package_path,
++                                       const QByteArray &soc_id,
++                                       QString *error = nullptr);
++
++    static QString sha256Hex(const QByteArray &data);
++    static quint16 xor16Le(const QByteArray &data);
++
++    static bool extractE0RejectionCode(const QString &error_msg, quint32 *raw_code);
++    static QString describeE0Rejection(quint32 raw_code);
++
++private:
++    static void setError(QString *error, const QString &message);
++};
++
++#endif // SOCIDCERTBUILDER_H
+diff --git a/ConsoleMode/CommandLineArguments.cpp b/ConsoleMode/CommandLineArguments.cpp
+index 08bd208..916a18a 100644
+--- a/ConsoleMode/CommandLineArguments.cpp
++++ b/ConsoleMode/CommandLineArguments.cpp
+@@ -37,8 +37,19 @@ static const QMap<QString, CommandLineOption> g_cmd_option_map = {
+                           "          SPFlashToolV6.exe -c download -f flash.xml\n",
+                           "operation"}},
+     {"cert_file_option", {QStringList() << "e" << "cert_file",
+-                          "certification file path.\n\t\tSPFlashToolV6.exe -e cert_file.cert -f flash.xml -c download\n",
++                          "certification file path. With --soc-id this is the 0xB00 template package; "
++                          "the tool writes a temporary SoC-ID-specific cert before connect.\n\t\t"
++                          "SPFlashToolV6.exe -e cert_file.cert -f flash.xml -c download\n",
+                           "cert file"}},
++    {"soc_id_option", {QStringList() << "soc-id" << "soc_id",
++                       "device raw 0xE7 SoC ID as 64 hex chars. Patches the cert-file token at 0xa40 "
++                       "and logs E0 rejection codes (0x7011 token mismatch vs target-mint codes).\n\t\t"
++                       "SPFlashToolV6.exe -e template.cert --soc-id <64hex> -i config.xml\n",
++                       "soc id"}},
++    {"soc_id_file_option", {QStringList() << "soc-id-file" << "soc_id_file",
++                            "file with device raw 0xE7 SoC ID (32 raw bytes or 64 hex chars); "
++                            "overrides XML soc-id-file.\n",
++                            "soc id file"}},
+     {"auth_file_option", {QStringList() << "a" << "auth_file",
+                           "authentication file path.\n\t\tSPFlashToolV6.exe -a auth_file.auth -f flash.xml -c download\n",
+                           "auth file"}},
+@@ -117,6 +128,16 @@ const QString &CommandLineArguments::getCertFilename() const
+     return m_cert_file_name;
+ }
+ 
++const QString &CommandLineArguments::getSocId() const
++{
++    return m_soc_id;
++}
++
++const QString &CommandLineArguments::getSocIdFilename() const
++{
++    return m_soc_id_file_name;
++}
++
+ const QString &CommandLineArguments::getComPortName() const
+ {
+     return m_com_port_name;
+@@ -186,6 +207,10 @@ CmdLineParseResult CommandLineArguments::parseCmdLine(const QStringList &cmd_arg
+     const QCommandLineOption operation_option(option.option_name, option.option_description, option.option_value_name);
+     option = g_cmd_option_map.value("cert_file_option");
+     const QCommandLineOption cert_file_option(option.option_name, option.option_description, option.option_value_name);
++    option = g_cmd_option_map.value("soc_id_option");
++    const QCommandLineOption soc_id_option(option.option_name, option.option_description, option.option_value_name);
++    option = g_cmd_option_map.value("soc_id_file_option");
++    const QCommandLineOption soc_id_file_option(option.option_name, option.option_description, option.option_value_name);
+     option = g_cmd_option_map.value("com_port_option");
+     const QCommandLineOption com_port_option(option.option_name, option.option_description, option.option_value_name);
+     option = g_cmd_option_map.value("redirect_option");
+@@ -213,6 +238,8 @@ CmdLineParseResult CommandLineArguments::parseCmdLine(const QStringList &cmd_arg
+     cmd_parser.addOption(flash_xml_option);
+     cmd_parser.addOption(operation_option);
+     cmd_parser.addOption(cert_file_option);
++    cmd_parser.addOption(soc_id_option);
++    cmd_parser.addOption(soc_id_file_option);
+     cmd_parser.addOption(com_port_option);
+     cmd_parser.addOption(battery_mode_option);
+     cmd_parser.addOption(reboot_option);
+@@ -286,6 +313,12 @@ CmdLineParseResult CommandLineArguments::parseCmdLine(const QStringList &cmd_arg
+     if (cmd_parser.isSet(com_port_option)) {
+         m_com_port_name = cmd_parser.value(com_port_option);
+     }
++    if (cmd_parser.isSet(soc_id_option)) {
++        m_soc_id = cmd_parser.value(soc_id_option);
++    }
++    if (cmd_parser.isSet(soc_id_file_option)) {
++        m_soc_id_file_name = cmd_parser.value(soc_id_file_option);
++    }
+ 
+     m_reboot_to_atm = cmd_parser.isSet(android_test_mode_option);
+ 
+@@ -296,6 +329,13 @@ bool CommandLineArguments::validArgumentValues() const
+ {
+     assert(m_console_mode_current_mode != ConsoleModeCurrentMode::UnknownMode);
+     //to valid argument option values
++    if (!m_soc_id_file_name.isEmpty()) {
++        QString error_msg;
++        if (!FileUtils::validFile(m_soc_id_file_name, error_msg)) {
++            LOGE("%s", qPrintable(error_msg));
++            return false;
++        }
++    }
+     if (m_console_mode_current_mode == ConsoleModeCurrentMode::ConfigXMLMode) {
+         return validConfigXMLFile();
+     } else {
+diff --git a/ConsoleMode/CommandLineArguments.h b/ConsoleMode/CommandLineArguments.h
+index f479b7d..55f2ea7 100644
+--- a/ConsoleMode/CommandLineArguments.h
++++ b/ConsoleMode/CommandLineArguments.h
+@@ -31,6 +31,8 @@ public:
+     const QString &getCommandName() const;
+     const QString &getAuthFilename() const;
+     const QString &getCertFilename() const;
++    const QString &getSocId() const;
++    const QString &getSocIdFilename() const;
+     const QString &getComPortName() const;
+     bool needRedirect() const;
+     const QString & getRSCProjName() const;
+@@ -71,6 +73,8 @@ private:
+     QString m_flash_xml_file_name;
+     QString m_auth_file_name;
+     QString m_cert_file_name;
++    QString m_soc_id;
++    QString m_soc_id_file_name;
+     QString m_cmd_name;
+     QString m_com_port_name;
+     QString m_file;
+diff --git a/ConsoleMode/Config.cpp b/ConsoleMode/Config.cpp
+index cbd184a..6361200 100644
+--- a/ConsoleMode/Config.cpp
++++ b/ConsoleMode/Config.cpp
+@@ -38,6 +38,14 @@ Config::Config(const std::shared_ptr<CommandLineArguments> &cmd_line_args)
+         if (!com_port.isEmpty()) {
+             m_general_setting->getConnArgs()->set_com_port_name(com_port);
+         }
++        QString soc_id = cmd_line_args->getSocId();
++        if (!soc_id.isEmpty()) {
++            m_general_setting->getConnArgs()->set_soc_id(soc_id);
++        }
++        QString soc_id_file = cmd_line_args->getSocIdFilename();
++        if (!soc_id_file.isEmpty()) {
++            m_general_setting->getConnArgs()->set_soc_id_file(soc_id_file);
++        }
+     }
+ }
+ 
+diff --git a/ConsoleMode/GeneralSetting.cpp b/ConsoleMode/GeneralSetting.cpp
+index 3082102..48fcafe 100644
+--- a/ConsoleMode/GeneralSetting.cpp
++++ b/ConsoleMode/GeneralSetting.cpp
+@@ -69,6 +69,8 @@ void GeneralSetting::initConnArgsByCmdOptions(const std::shared_ptr<CommandLineA
+     m_conn_args->set_flash_xml_file(args->getFlashXMLFilename());
+     m_conn_args->set_auth_file(args->getAuthFilename());
+     m_conn_args->set_cert_file(args->getCertFilename());
++    m_conn_args->set_soc_id(args->getSocId());
++    m_conn_args->set_soc_id_file(args->getSocIdFilename());
+     m_conn_args->set_com_port_type(COM_PORT_TYPE::COM_PORT_USB_PCIE);
+     m_conn_args->set_com_port_name(args->getComPortName());
+     QString cmd_name = args->getCommandName();
+diff --git a/Libs/console_mode.xsd b/Libs/console_mode.xsd
+index 0cf7e28..16833ae 100644
+--- a/Libs/console_mode.xsd
++++ b/Libs/console_mode.xsd
+@@ -28,7 +28,9 @@
+ 	    <xs:element name="flash-xml" type="xs:string"/>
+ 		<xs:element name="auth-file" type="xs:string"/>
+ 		<xs:element name="cert-file" type="xs:string"/>
+-		<xs:element name="da-file" type="xs:string" minOccurs="0"/>		
++		<xs:element name="da-file" type="xs:string" minOccurs="0"/>
++		<xs:element name="soc-id" type="xs:string" minOccurs="0"/>
++		<xs:element name="soc-id-file" type="xs:string" minOccurs="0"/>
+ 	  </xs:sequence>
+ 	  <xs:attributeGroup ref="connect_attrs"/>
+ 	</xs:complexType>
+diff --git a/SPFlashToolV6.pro b/SPFlashToolV6.pro
+index 7e3a927..d48a57c 100644
+--- a/SPFlashToolV6.pro
++++ b/SPFlashToolV6.pro
+@@ -60,6 +60,7 @@ SOURCES += \
+     Com/COMFinderWrapper.cpp \
+     Conn/Connection.cpp \
+     Conn/ConnectionArgs.cpp \
++    Conn/SocIdCertBuilder.cpp \
+     ConsoleMode/CommandLineArguments.cpp \
+     ConsoleMode/CommandSetting.cpp \
+     ConsoleMode/CommandSettingValidator.cpp \
+@@ -191,6 +192,7 @@ HEADERS += \
+     Com/COMFinderWrapper.h \
+     Conn/Connection.h \
+     Conn/ConnectionArgs.h \
++    Conn/SocIdCertBuilder.h \
+     ConsoleMode/CommandLineArguments.h \
+     ConsoleMode/CommandSetting.h \
+     ConsoleMode/CommandSettingValidator.h \

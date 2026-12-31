@@ -1,0 +1,790 @@
+diff --git a/Conn/Connection.cpp b/Conn/Connection.cpp
+index 8034e84..8ccf280 100644
+--- a/Conn/Connection.cpp
++++ b/Conn/Connection.cpp
+@@ -34,7 +34,8 @@ Connection::Connection(const std::shared_ptr<ConnectionArgs> conn_args,
+                        const std::shared_ptr<SetRuntimeParaCmdXML> p_runtime_parameter):
+     m_conn_args(conn_args),
+     m_cmd_callback(mainwindow_callback),
+-    m_runtime_paramter(p_runtime_parameter)
++    m_runtime_paramter(p_runtime_parameter),
++    m_connected_stage(CONN_END_STAGE::CONN_UNKNOWN)
+ {
+     m_hsession = CFlashToolAPI::cflashtool_create_session();
+ 
+@@ -57,6 +58,10 @@ void Connection::connect()
+     assert(CONN_END_STAGE::CONN_UNKNOWN != m_conn_args->get_conn_end_strage());
+     assert(COM_PORT_TYPE::COM_PORT_UNKNOWN != m_conn_args->get_com_port_type());
+ 
++    m_session_signature = m_conn_args->get_session_signature();
++    m_runtime_signature = m_runtime_paramter ? m_runtime_paramter->toCmdString() : QString();
++    m_connected_stage = CONN_END_STAGE::CONN_UNKNOWN;
++
+     scan_com_port();
+     LOGI("scan device succeed, symbolic_link: %s", m_symbolic_link);
+ 
+@@ -65,15 +70,53 @@ void Connection::connect()
+     m_da_hw_info.clear();
+ 
+     conn_brom();
++    m_connected_stage = CONN_END_STAGE::BROM_STAGE;
+ 
+     if (m_conn_args->get_conn_end_strage() > CONN_END_STAGE::BROM_STAGE) {
+         conn_da();
++        m_connected_stage = m_conn_args->get_conn_end_strage();
+     }
+ #ifdef _WIN32
+     this->printDriverVersion();
+ #endif
+ }
+ 
++bool Connection::can_reuse(const std::shared_ptr<ConnectionArgs> &conn_args,
++                           const QString &runtime_signature) const
++{
++    if (!is_connected() || !conn_args) {
++        return false;
++    }
++    if (m_session_signature != conn_args->get_session_signature()) {
++        return false;
++    }
++    if (m_runtime_signature != runtime_signature) {
++        LOGI("runtime parameters changed; keeping existing live BROM/DA connection");
++    }
++    return true;
++}
++
++void Connection::upgrade_to(const std::shared_ptr<ConnectionArgs> &conn_args,
++                            const std::shared_ptr<SetRuntimeParaCmdXML> &runtime_parameter)
++{
++    assert(conn_args);
++    assert(runtime_parameter);
++    const CONN_END_STAGE target_stage = conn_args->get_conn_end_strage();
++    if (target_stage <= m_connected_stage) {
++        return;
++    }
++    if (m_connected_stage != CONN_END_STAGE::BROM_STAGE) {
++        THROW_APP_EXCEPTION(E_ERROR,
++                            QStringLiteral("cannot upgrade existing DA connection stage without reconnect"))
++    }
++    m_conn_args = conn_args;
++    m_runtime_paramter = runtime_parameter;
++    m_runtime_signature = runtime_parameter->toCmdString();
++    LOGI("upgrading live BROM session to DA stage: %s", qPrintable(m_conn_args->get_flash_mode()));
++    conn_da();
++    m_connected_stage = target_stage;
++}
++
+ void Connection::scan_com_port()
+ {
+     LOGI("scan device START.");
+diff --git a/Conn/Connection.h b/Conn/Connection.h
+index 178792e..687db18 100644
+--- a/Conn/Connection.h
++++ b/Conn/Connection.h
+@@ -25,9 +25,15 @@ public:
+     virtual ~Connection();
+ 
+     void connect();
++    void upgrade_to(const std::shared_ptr<ConnectionArgs> &conn_args,
++                    const std::shared_ptr<SetRuntimeParaCmdXML> &runtime_parameter);
+ 
+     inline HSESSION get_hsession() const { return m_hsession; }
+     QString getDAHWInfo() const { return m_da_hw_info; }
++    CONN_END_STAGE get_connected_stage() const { return m_connected_stage; }
++    bool is_connected() const { return m_connected_stage != CONN_END_STAGE::CONN_UNKNOWN; }
++    bool can_reuse(const std::shared_ptr<ConnectionArgs> &conn_args,
++                   const QString &runtime_signature) const;
+ 
+ private:
+ #ifdef _WIN32
+@@ -46,6 +52,9 @@ private:
+     std::shared_ptr<SetRuntimeParaCmdXML> m_runtime_paramter;
+     QString m_generated_cert_path;
+     HSESSION m_hsession;
++    QString m_session_signature;
++    QString m_runtime_signature;
++    CONN_END_STAGE m_connected_stage;
+ 
+     char m_symbolic_link[COM_PORT_NAME_MAX_LENGTH] = {0};
+     QString m_da_hw_info;
+diff --git a/Conn/ConnectionArgs.cpp b/Conn/ConnectionArgs.cpp
+index 33d550f..aca876f 100644
+--- a/Conn/ConnectionArgs.cpp
++++ b/Conn/ConnectionArgs.cpp
+@@ -1,6 +1,7 @@
+ #include "ConnectionArgs.h"
+ #include <cassert>
+ #include <memory>
++#include <QStringList>
+ #include "../Err/Exception.h"
+ #include "../Inc/error_code.h"
+ #include "../XML/Parser/FlashXMLParser.h"
+@@ -163,7 +164,7 @@ QString ConnectionArgs::get_flash_mode() const
+ 
+ QString ConnectionArgs::get_com_port_clue() const
+ {
+-    QString com_port_clue QStringLiteral("COM://");
++    QString com_port_clue = QStringLiteral("COM://");
+     if (!m_com_port_name.isEmpty()) {
+         com_port_clue += m_com_port_name;
+     }
+@@ -175,6 +176,31 @@ COM_PORT_TYPE ConnectionArgs::get_com_port_type() const
+     return m_com_port_type;
+ }
+ 
++QString ConnectionArgs::get_baud_rate() const
++{
++    return m_baud_rate;
++}
++
++QString ConnectionArgs::get_da_file() const
++{
++    return m_da_file;
++}
++
++QString ConnectionArgs::get_session_signature() const
++{
++    QStringList fields;
++    fields << QString::number(static_cast<int>(m_com_port_type))
++           << m_com_port_name
++           << m_baud_rate
++           << m_flash_xml_file
++           << m_auth_file
++           << m_cert_file
++           << m_soc_id
++           << m_soc_id_file
++           << m_da_file;
++    return fields.join(QStringLiteral("\n"));
++}
++
+ CONN_END_STAGE ConnectionArgs::get_conn_end_strage() const
+ {
+     return m_conn_end_stage;
+diff --git a/Conn/ConnectionArgs.h b/Conn/ConnectionArgs.h
+index 83271bc..e5393db 100644
+--- a/Conn/ConnectionArgs.h
++++ b/Conn/ConnectionArgs.h
+@@ -23,6 +23,9 @@ public:
+     QString get_brom_conn_options() const;
+     QString get_flash_mode() const;
+     QString get_com_port_clue() const;
++    QString get_baud_rate() const;
++    QString get_da_file() const;
++    QString get_session_signature() const;
+     COM_PORT_TYPE get_com_port_type() const;
+     CONN_END_STAGE get_conn_end_strage() const;
+ 
+diff --git a/Inc/CFlashToolTypes.h b/Inc/CFlashToolTypes.h
+index f564ccc..c63f3fc 100644
+--- a/Inc/CFlashToolTypes.h
++++ b/Inc/CFlashToolTypes.h
+@@ -50,6 +50,11 @@ enum class REBOOT_TYPE: unsigned char {
+     DISCONNECT
+ };
+ 
++enum class REBOOT_TARGET: unsigned char {
++    SYSTEM = 0,
++    FASTBOOT
++};
++
+ enum class BOOT_MODE_CONNECT_TYPE: unsigned char {
+     CONN_TYPE_USB = 0,
+     CONN_TYPE_UART,
+diff --git a/UI/Forms/BromConnSettingWidget.ui b/UI/Forms/BromConnSettingWidget.ui
+index e8eba32..6096ea3 100644
+--- a/UI/Forms/BromConnSettingWidget.ui
++++ b/UI/Forms/BromConnSettingWidget.ui
+@@ -250,12 +250,12 @@
+             <number>9</number>
+            </property>
+            <item>
+-            <widget class="QRadioButton" name="radioButton_warm_reset">
++            <widget class="QRadioButton" name="radioButton_reboot_system">
+              <property name="toolTip">
+-              <string>WDT Reset</string>
++              <string>Reboot to system</string>
+              </property>
+              <property name="text">
+-              <string>Warm Reset</string>
++              <string>System</string>
+              </property>
+              <property name="checked">
+               <bool>true</bool>
+@@ -263,12 +263,12 @@
+             </widget>
+            </item>
+            <item>
+-            <widget class="QRadioButton" name="radioButton_cold_reset">
++            <widget class="QRadioButton" name="radioButton_reboot_fastboot">
+              <property name="toolTip">
+-              <string>PMIC Cold Reset</string>
++              <string>Reboot to fastboot</string>
+              </property>
+              <property name="text">
+-              <string>Cold Reset</string>
++              <string>Fastboot</string>
+              </property>
+             </widget>
+            </item>
+@@ -277,6 +277,29 @@
+         </item>
+        </layout>
+       </item>
++      <item>
++       <widget class="QGroupBox" name="groupBox_manualReboot">
++        <property name="title">
++         <string>Manual Reboot</string>
++        </property>
++        <layout class="QHBoxLayout" name="horizontalLayout_manualReboot">
++         <item>
++          <widget class="QPushButton" name="pushButton_rebootSystem">
++           <property name="text">
++            <string>Reboot to System</string>
++           </property>
++          </widget>
++         </item>
++         <item>
++          <widget class="QPushButton" name="pushButton_rebootFastboot">
++           <property name="text">
++            <string>Reboot to Fastboot</string>
++           </property>
++          </widget>
++         </item>
++        </layout>
++       </widget>
++      </item>
+      </layout>
+     </widget>
+    </item>
+diff --git a/UI/Src/BackgroundWorker.cpp b/UI/Src/BackgroundWorker.cpp
+index 6469b12..cbf22f7 100644
+--- a/UI/Src/BackgroundWorker.cpp
++++ b/UI/Src/BackgroundWorker.cpp
+@@ -6,6 +6,7 @@
+ #include "../../Conn/ConnectionArgs.h"
+ #include "../../Cmd/MainWindowCallBack.h"
+ #include "../../XML/CmdGenerator/ICmdXMLGenerator.h"
++#include "../../XML/CmdGenerator/SetRuntimeParaCmdXML.h"
+ #include "../../Cmd/CmdWrapper.h"
+ #include "../../Cmd/CmdExecutor.h"
+ #include "../../Inc/error_code.h"
+@@ -20,7 +21,8 @@ std::atomic_bool BackgroundWorker::m_interaction_finished(true);
+ BackgroundWorker::BackgroundWorker(const std::shared_ptr<MainWindowCallBack> mainwindow_callback):
+     m_mainwindow_callback(mainwindow_callback),
+     m_need_interaction(false),
+-    m_need_tracking_device(false)
++    m_need_tracking_device(false),
++    m_release_connection_after_run(false)
+ {
+ 
+ }
+@@ -31,6 +33,20 @@ BackgroundWorker::~BackgroundWorker()
+     this->wait();
+     resetCurrentJobStatus();
+     slot_reset_common_jobs();
++    releaseConnection();
++}
++
++void BackgroundWorker::setReleaseConnectionAfterRun(bool release)
++{
++    m_release_connection_after_run = release;
++}
++
++void BackgroundWorker::releaseConnection()
++{
++    if (m_connection) {
++        LOGI("releasing persistent BROM/DA connection");
++        m_connection.reset();
++    }
+ }
+ 
+ void BackgroundWorker::setConnArgs(std::shared_ptr<ConnectionArgs> p_conn_args)
+@@ -76,6 +92,49 @@ void BackgroundWorker::slot_reset_common_jobs()
+ {
+     m_connArgs.reset();
+     m_rumtime_parameter.reset();
++    m_release_connection_after_run = false;
++}
++
++void BackgroundWorker::ensureConnection()
++{
++    assert(m_connArgs);
++    assert(m_mainwindow_callback);
++    assert(m_rumtime_parameter);
++    const QString runtime_signature = m_rumtime_parameter->toCmdString();
++    if (m_connection && m_connection->can_reuse(m_connArgs, runtime_signature)) {
++        const CONN_END_STAGE connected_stage = m_connection->get_connected_stage();
++        const CONN_END_STAGE requested_stage = m_connArgs->get_conn_end_strage();
++        if (requested_stage == connected_stage) {
++            LOGI("reusing persistent BROM/DA connection: connected_stage=%d requested_stage=%d",
++                 static_cast<int>(connected_stage),
++                 static_cast<int>(requested_stage));
++            return;
++        }
++        if (connected_stage == CONN_END_STAGE::BROM_STAGE &&
++                requested_stage > connected_stage) {
++            try {
++                m_connection->upgrade_to(m_connArgs, m_rumtime_parameter);
++                return;
++            } catch (...) {
++                m_connection.reset();
++                throw;
++            }
++        }
++        LOGI("connection stage changed incompatibly; releasing persistent BROM/DA connection "
++             "(connected_stage=%d requested_stage=%d)",
++             static_cast<int>(connected_stage),
++             static_cast<int>(requested_stage));
++        m_connection.reset();
++    } else if (m_connection) {
++        LOGI("connection config changed; releasing persistent BROM/DA connection");
++        m_connection.reset();
++    }
++
++    std::shared_ptr<Connection> conn = std::make_shared<Connection>(m_connArgs,
++                                                                    m_mainwindow_callback,
++                                                                    m_rumtime_parameter);
++    conn->connect();
++    m_connection = conn;
+ }
+ 
+ void BackgroundWorker::run()
+@@ -90,10 +149,8 @@ void BackgroundWorker::run()
+     callbacks_struct_t cbs;
+     try
+     {
+-        std::shared_ptr<Connection> conn = std::make_shared<Connection>(m_connArgs,
+-                                                                        m_mainwindow_callback,
+-                                                                        m_rumtime_parameter);
+-        conn->connect();
++        ensureConnection();
++        std::shared_ptr<Connection> conn = m_connection;
+ 
+         m_mainwindow_callback->setupCmdCallbackStruct(&cbs);
+ 
+@@ -147,6 +204,10 @@ void BackgroundWorker::run()
+         isOK = false;
+     }
+ 
++    if (m_release_connection_after_run) {
++        releaseConnection();
++    }
++
+     emit signal_current_operation_finished();
+     if (isOK) {
+         emit signal_current_operation_ok();
+diff --git a/UI/Src/BackgroundWorker.h b/UI/Src/BackgroundWorker.h
+index 0f84ffe..4dd35eb 100644
+--- a/UI/Src/BackgroundWorker.h
++++ b/UI/Src/BackgroundWorker.h
+@@ -9,6 +9,7 @@
+ #include <atomic>
+ 
+ class ConnectionArgs;
++class Connection;
+ class MainWindowCallBack;
+ 
+ #include "../../Cmd/CallbackTypes.h"
+@@ -37,6 +38,8 @@ public:
+ 
+     void setNeedInteraction(bool need_interaction);
+     void setNeedTrackingDevice(bool need_tracking);
++    void setReleaseConnectionAfterRun(bool release);
++    void releaseConnection();
+ 
+ signals:
+     void signal_current_operation_finished();
+@@ -51,10 +54,12 @@ protected:
+     virtual void run();
+ 
+ private:
++    void ensureConnection();
+     void resetCurrentJobStatus();
+ 
+ private:
+     std::shared_ptr<ConnectionArgs> m_connArgs;
++    std::shared_ptr<Connection> m_connection;
+     std::list<std::shared_ptr<CmdWrapper>> m_jobs;
+     CmdWrapperSPList m_interaction_jobs;
+ 
+@@ -62,6 +67,7 @@ private:
+     std::shared_ptr<SetRuntimeParaCmdXML> m_rumtime_parameter;
+     bool m_need_interaction;
+     bool m_need_tracking_device;
++    bool m_release_connection_after_run;
+ };
+ 
+ #endif // BACKGROUNDWORKER_H
+diff --git a/UI/Src/BromConnSettingWidget.cpp b/UI/Src/BromConnSettingWidget.cpp
+index be0f63f..0855085 100644
+--- a/UI/Src/BromConnSettingWidget.cpp
++++ b/UI/Src/BromConnSettingWidget.cpp
+@@ -33,16 +33,25 @@ BromConnSettingWidget::~BromConnSettingWidget()
+ REBOOT_TYPE BromConnSettingWidget::getRebootType() const
+ {
+     if (ui->groupBox_autoReboot->isChecked()) {
+-        if (ui->radioButton_cold_reset->isEnabled() && ui->radioButton_cold_reset->isChecked()) {
+-            return REBOOT_TYPE::PMIC_COLD_RESET;
+-        } else {
+-            return REBOOT_TYPE::IMMEDIATE;
+-        }
++        return REBOOT_TYPE::IMMEDIATE;
+     } else {
+         return REBOOT_TYPE::DISCONNECT;
+     }
+ }
+ 
++bool BromConnSettingWidget::isAutoRebootEnabled() const
++{
++    return ui->groupBox_autoReboot->isChecked();
++}
++
++REBOOT_TARGET BromConnSettingWidget::getAutoRebootTarget() const
++{
++    if (ui->radioButton_reboot_fastboot->isChecked()) {
++        return REBOOT_TARGET::FASTBOOT;
++    }
++    return REBOOT_TARGET::SYSTEM;
++}
++
+ QString BromConnSettingWidget::getBaudrate() const
+ {
+     QString s_baud_rate;
+@@ -90,7 +99,7 @@ void BromConnSettingWidget::updateAdvancedMode(bool advanced_mode)
+         ui->radioButton_usb_pcie->click();
+         showUARTInfo(false);
+     }
+-    this->showRebootOptions(advanced_mode && !ToolInfo::IsCustomerVer());
++    this->showRebootOptions(!ToolInfo::IsCustomerVer());
+ }
+ 
+ void BromConnSettingWidget::showUARTInfo(bool show)
+@@ -100,8 +109,9 @@ void BromConnSettingWidget::showUARTInfo(bool show)
+ 
+ void BromConnSettingWidget::showRebootOptions(bool show)
+ {
+-    ui->radioButton_warm_reset->setVisible(show);
+-    ui->radioButton_cold_reset->setVisible(show);
++    ui->radioButton_reboot_system->setVisible(show);
++    ui->radioButton_reboot_fastboot->setVisible(show);
++    ui->groupBox_autoReboot->setVisible(show);
+     if (!show) {
+         ui->groupBox_autoReboot->setStyleSheet(AUTO_REBOOT_GROUPBOX_UNCHECKED_STYLE_SHEET);
+     } else {
+@@ -111,9 +121,10 @@ void BromConnSettingWidget::showRebootOptions(bool show)
+ 
+ void BromConnSettingWidget::setUIState()
+ {
+-    ui->groupBox_autoReboot->setChecked(!ToolInfo::IsCustomerVer());
++    ui->groupBox_autoReboot->setChecked(false);
+     updateAdvancedMode(false);
+     showUARTInfo(false);
++    on_groupBox_autoReboot_clicked(ui->groupBox_autoReboot->isChecked());
+ 
+     loadSettings();
+ }
+@@ -158,6 +169,8 @@ void BromConnSettingWidget::createConnections()
+     connect(ui->radioButton_auto_detect, &QRadioButton::clicked, this, &BromConnSettingWidget::signal_update_status_port_info);
+     connect(ui->comboBox_com_port, &QComboBox::currentTextChanged, this, &BromConnSettingWidget::signal_update_status_port_info);
+     connect(ui->comboBox_baud_rate, &QComboBox::currentTextChanged, this, &BromConnSettingWidget::signal_update_status_port_info);
++    connect(ui->pushButton_rebootSystem, &QPushButton::clicked, this, &BromConnSettingWidget::signal_reboot_to_system);
++    connect(ui->pushButton_rebootFastboot, &QPushButton::clicked, this, &BromConnSettingWidget::signal_reboot_to_fastboot);
+ }
+ 
+ void BromConnSettingWidget::refreshCOMPortInfo()
+@@ -253,6 +266,6 @@ void BromConnSettingWidget::slot_get_com_ports(const QList<QString> &com_ports)
+ 
+ void BromConnSettingWidget::on_groupBox_autoReboot_clicked(bool checked)
+ {
+-    ui->radioButton_warm_reset->setEnabled(checked);
+-    ui->radioButton_cold_reset->setEnabled(checked);
++    ui->radioButton_reboot_system->setEnabled(checked);
++    ui->radioButton_reboot_fastboot->setEnabled(checked);
+ }
+diff --git a/UI/Src/BromConnSettingWidget.h b/UI/Src/BromConnSettingWidget.h
+index 6746006..b9d36bc 100644
+--- a/UI/Src/BromConnSettingWidget.h
++++ b/UI/Src/BromConnSettingWidget.h
+@@ -24,6 +24,8 @@ public:
+     void unLockUI();
+ 
+     REBOOT_TYPE getRebootType() const;
++    bool isAutoRebootEnabled() const;
++    REBOOT_TARGET getAutoRebootTarget() const;
+     QString getBaudrate() const;
+     QString getComPortName() const;
+     COM_PORT_TYPE getComPortType() const;
+@@ -40,6 +42,8 @@ public:
+ 
+ signals:
+     void signal_update_status_port_info();
++    void signal_reboot_to_system();
++    void signal_reboot_to_fastboot();
+ 
+ private slots:
+     void slot_com_port_changed();
+diff --git a/UI/Src/DLCertWidget.cpp b/UI/Src/DLCertWidget.cpp
+index 2b40807..388efe1 100644
+--- a/UI/Src/DLCertWidget.cpp
++++ b/UI/Src/DLCertWidget.cpp
+@@ -69,7 +69,9 @@ CmdWrapperSPList DLCertWidget::createCmdWrapperList()
+ {
+     CmdWrapperSPList cmdWrapperList;
+     cmdWrapperList.push_back(this->createCmdWrapper());
+-    cmdWrapperList.push_back(m_mainwindow->createWDTCmdWrapper());
++    foreach (auto reboot_wrapper, m_mainwindow->createAutoRebootCmdWrappers()) {
++        cmdWrapperList.push_back(reboot_wrapper);
++    }
+     return cmdWrapperList;
+ }
+ 
+diff --git a/UI/Src/DownloadWidget.cpp b/UI/Src/DownloadWidget.cpp
+index 1ed458f..a750c61 100644
+--- a/UI/Src/DownloadWidget.cpp
++++ b/UI/Src/DownloadWidget.cpp
+@@ -113,7 +113,9 @@ CmdWrapperSPList DownloadWidget::createCmdWrapperList()
+     if (OptionIniFileMgr::getInstance()->getBoot_to_fastmode()) {
+         cmd_wrapper_list.push_back(this->createFastBootModeCmdWrapper());
+     }
+-    cmd_wrapper_list.push_back(m_mainwindow->createWDTCmdWrapper());
++    foreach (auto reboot_wrapper, m_mainwindow->createAutoRebootCmdWrappers()) {
++        cmd_wrapper_list.push_back(reboot_wrapper);
++    }
+ 
+     return cmd_wrapper_list;
+ }
+diff --git a/UI/Src/FFUWidget.cpp b/UI/Src/FFUWidget.cpp
+index c86c16d..4bf4ad6 100644
+--- a/UI/Src/FFUWidget.cpp
++++ b/UI/Src/FFUWidget.cpp
+@@ -44,6 +44,7 @@ void FFUWidget::on_toolButton_Firmwate_Update_clicked()
+     }
+     m_mainwindow->setupBeforeCmdOperation(getConnStage());
+     m_mainwindow->addCmdWrapper(this->createFirmwareUpdateCmdWrapper());
++    m_mainwindow->addCmdWrapper(m_mainwindow->createAutoRebootCmdWrappers());
+     m_mainwindow->startCmd(tr("UFS Firmware Update Ok"));
+ }
+ 
+@@ -51,6 +52,7 @@ void FFUWidget::on_toolButton_UFS_Config_clicked()
+ {
+     m_mainwindow->setupBeforeCmdOperation(getConnStage());
+     m_mainwindow->addCmdWrapper(this->createUFSConfigCmdWrapper());
++    m_mainwindow->addCmdWrapper(m_mainwindow->createAutoRebootCmdWrappers());
+     m_mainwindow->startCmd(tr("UFS Config Ok"));
+ }
+ 
+diff --git a/UI/Src/FormatWidget.cpp b/UI/Src/FormatWidget.cpp
+index a18133f..0826112 100644
+--- a/UI/Src/FormatWidget.cpp
++++ b/UI/Src/FormatWidget.cpp
+@@ -173,7 +173,9 @@ CmdWrapperSPList FormatWidget::createCmdWrapperList()
+ {
+     CmdWrapperSPList cmd_wrapper_list;
+     cmd_wrapper_list.push_back(this->createCmdWrapper());
+-    cmd_wrapper_list.push_back(m_mainwindow->createWDTCmdWrapper());
++    foreach (auto reboot_wrapper, m_mainwindow->createAutoRebootCmdWrappers()) {
++        cmd_wrapper_list.push_back(reboot_wrapper);
++    }
+     return cmd_wrapper_list;
+ }
+ 
+diff --git a/UI/Src/MainWindow.cpp b/UI/Src/MainWindow.cpp
+index 92e339f..5b9524b 100644
+--- a/UI/Src/MainWindow.cpp
++++ b/UI/Src/MainWindow.cpp
+@@ -29,6 +29,7 @@
+ #include "../../Cmd/CmdWrapper.h"
+ #include "../../XML/CmdGenerator/SetRuntimeParaCmdXML.h"
+ #include "../../XML/CmdGenerator/RebootCmdXML.h"
++#include "../../XML/CmdGenerator/SetBootModeCmdXML.h"
+ #include "../../XML/Parser/FlashXMLParser.h"
+ #include "../../XML/CmdGenerator/EMMCControlCmdXML.h"
+ #include "../../Utility/FileUtils.h"
+@@ -133,6 +134,7 @@ void MainWindow::setupBeforeCmdOperation(CONN_END_STAGE conn_end_strage, bool in
+ {
+     m_backgroundworker->setConnArgs(this->createConnSetting(conn_end_strage));
+     m_backgroundworker->setRuntimeParameter(this->createRuntimeParamterSetting(initial_dram));
++    m_backgroundworker->setReleaseConnectionAfterRun(ui->bromConnSettingWidget->isAutoRebootEnabled());
+     // MUST add the Check Storage Life Cycle Cmd as the first one if needed. To avoid forget it, so write here.
+     if (conn_end_strage == CONN_END_STAGE::SECOND_DA_STAGE) {
+ #ifdef _INTERNAL_PHONE_TRACKING_MODE
+@@ -524,12 +526,52 @@ void MainWindow::setNeedInteraction(bool need_interaction)
+     m_backgroundworker->setNeedInteraction(need_interaction);
+ }
+ 
+-cmd_wrapper_ptr MainWindow::createWDTCmdWrapper() const
++CmdWrapperSPList MainWindow::createRebootCmdWrappers(REBOOT_TARGET target) const
+ {
+-    REBOOT_TYPE reboot_type = ui->bromConnSettingWidget->getRebootType();
++    CmdWrapperSPList wrappers;
++    if (target == REBOOT_TARGET::FASTBOOT) {
++        wrappers.push_back(std::make_shared<CmdWrapper>(std::make_shared<FastBootModeCmdXML>()));
++    }
+     std::shared_ptr<RebootCmdXML> reboot_setting = std::make_shared<RebootCmdXML>();
+-    reboot_setting->setRebootType(reboot_type);
+-    return std::make_shared<CmdWrapper>(reboot_setting);
++    reboot_setting->setRebootType(REBOOT_TYPE::IMMEDIATE);
++    wrappers.push_back(std::make_shared<CmdWrapper>(reboot_setting));
++    return wrappers;
++}
++
++CmdWrapperSPList MainWindow::createAutoRebootCmdWrappers() const
++{
++    if (!ui->bromConnSettingWidget->isAutoRebootEnabled()) {
++        return CmdWrapperSPList();
++    }
++    return createRebootCmdWrappers(ui->bromConnSettingWidget->getAutoRebootTarget());
++}
++
++void MainWindow::triggerManualReboot(REBOOT_TARGET target)
++{
++    if (m_lockui_on) {
++        return;
++    }
++    if (!isFlashXMLLoaded()) {
++        Utils::flashtool_message_box(this, nullptr, WARNING_MSGBOX,
++                                     STRING_TOOL_NAME, STRING_SELECT_FLASH_XML, STRING_OK);
++        return;
++    }
++    setupBeforeCmdOperation(CONN_END_STAGE::SECOND_DA_STAGE);
++    m_backgroundworker->setReleaseConnectionAfterRun(true);
++    this->addCmdWrapper(createRebootCmdWrappers(target));
++    this->startCmd(target == REBOOT_TARGET::FASTBOOT
++                   ? tr("Reboot to Fastboot")
++                   : tr("Reboot to System"));
++}
++
++void MainWindow::slot_reboot_to_system()
++{
++    triggerManualReboot(REBOOT_TARGET::SYSTEM);
++}
++
++void MainWindow::slot_reboot_to_fastboot()
++{
++    triggerManualReboot(REBOOT_TARGET::FASTBOOT);
+ }
+ 
+ std::shared_ptr<SetRuntimeParaCmdXML> MainWindow::createRuntimeParamterSetting(bool initial_dram) const
+@@ -594,6 +636,9 @@ void MainWindow::closeEvent(QCloseEvent *event)
+         {
+             //wait for real stop;
+             this->stopCmd(false);
++            if (m_backgroundworker) {
++                m_backgroundworker->releaseConnection();
++            }
+             saveReadBackSetting();
+         }
+         else if(promptbutton == 1)
+@@ -603,6 +648,9 @@ void MainWindow::closeEvent(QCloseEvent *event)
+         }
+     } else {
+         LOGD("UI has unlocked!");
++        if (m_backgroundworker) {
++            m_backgroundworker->releaseConnection();
++        }
+         saveReadBackSetting();
+         event->accept();
+     }
+@@ -699,6 +747,10 @@ void MainWindow::connectSignals()
+             SLOT(slot_setMenuItemStatus()));
+     connect(ui->bromConnSettingWidget, &BromConnSettingWidget::signal_update_status_port_info,
+             this, &MainWindow::slot_update_status_port_info);
++    connect(ui->bromConnSettingWidget, &BromConnSettingWidget::signal_reboot_to_system,
++            this, &MainWindow::slot_reboot_to_system);
++    connect(ui->bromConnSettingWidget, &BromConnSettingWidget::signal_reboot_to_fastboot,
++            this, &MainWindow::slot_reboot_to_fastboot);
+     connect(this, SIGNAL(signal_language_change(int)), this, SLOT(slot_language_changed(int)));
+     connect(m_time_label_timer, SIGNAL(timeout()), this, SLOT(slot_UpdateTimeLabel()));
+     connect(ui->tabWidget, &QTabWidget::currentChanged, this, &MainWindow::slot_current_tab_page_changed);
+diff --git a/UI/Src/MainWindow.h b/UI/Src/MainWindow.h
+index b116e59..075dd71 100644
+--- a/UI/Src/MainWindow.h
++++ b/UI/Src/MainWindow.h
+@@ -64,7 +64,7 @@ public:
+     void addCmdWrapper(const CmdWrapperSPList cmd_wrapper_list);
+     void addInteractionCmdWrapperList(const CmdWrapperSPList cmd_wrapper_list);
+     void setNeedInteraction(bool need_interaction);
+-    cmd_wrapper_ptr createWDTCmdWrapper() const;
++    CmdWrapperSPList createAutoRebootCmdWrappers() const;
+     void startCmd();
+     void startCmd(const QString &success_title);
+     void stopCmd(bool is_stopped_by_user = true);
+@@ -144,6 +144,8 @@ private slots:
+                                          unsigned long long data_xferd, const QString &info);
+     void slot_com_port_status(const std::string &symbolic_port_name);
+     void slot_da_connected(const QString &da_conn_xml);
++    void slot_reboot_to_system();
++    void slot_reboot_to_fastboot();
+     //shortcut slots
+     void toggleEnableAdvanceMode();
+     void toggleBromAdapterWidget();
+@@ -183,6 +185,8 @@ private slots:
+ private:
+     //functions related to command operation begin
+     std::shared_ptr<ConnectionArgs> createConnSetting(CONN_END_STAGE conn_end_strage) const;
++    CmdWrapperSPList createRebootCmdWrappers(REBOOT_TARGET target) const;
++    void triggerManualReboot(REBOOT_TARGET target);
+     std::shared_ptr<SetRuntimeParaCmdXML> createRuntimeParamterSetting(bool initial_dram) const;
+     std::shared_ptr<CmdWrapper> createCheckStorageLifeCycleCmdWrapper() const;
+     //functions related to command operation end
+diff --git a/UI/Src/MemoryTestWidget.cpp b/UI/Src/MemoryTestWidget.cpp
+index 8c1d8dd..293ce2e 100644
+--- a/UI/Src/MemoryTestWidget.cpp
++++ b/UI/Src/MemoryTestWidget.cpp
+@@ -245,7 +245,7 @@ void MemoryTestWidget::doDramRepairOperation()
+     }
+     m_mainwindow->setupBeforeCmdOperation(CONN_END_STAGE::FIRST_DA_STAGE, false);
+     m_mainwindow->addCmdWrapper(this->createDramRepairCmdWrapper());
+-    m_mainwindow->addCmdWrapper(m_mainwindow->createWDTCmdWrapper());
++    m_mainwindow->addCmdWrapper(m_mainwindow->createAutoRebootCmdWrappers());
+     m_mainwindow->startCmd(tr("DRAM repair"));
+ }
+ 
+@@ -259,7 +259,7 @@ void MemoryTestWidget::doMemoryTestOperation()
+     }
+     m_mainwindow->setupBeforeCmdOperation(CONN_END_STAGE::FIRST_DA_STAGE);
+     m_mainwindow->addCmdWrapper(this->createCmdWrapper());
+-    m_mainwindow->addCmdWrapper(m_mainwindow->createWDTCmdWrapper());
++    m_mainwindow->addCmdWrapper(m_mainwindow->createAutoRebootCmdWrappers());
+     m_mainwindow->startCmd(tr("Memory Test Ok"));
+ }
+ 
+diff --git a/UI/Src/ReadBackWidget.cpp b/UI/Src/ReadBackWidget.cpp
+index 00f7559..144e242 100644
+--- a/UI/Src/ReadBackWidget.cpp
++++ b/UI/Src/ReadBackWidget.cpp
+@@ -92,7 +92,9 @@ CmdWrapperSPList ReadBackWidget::createManualRBCmdWrapperList()
+         cmd_wrapper_list.push_back(cmd_wrapper);
+     }
+ 
+-    cmd_wrapper_list.push_back(m_mainwindow->createWDTCmdWrapper());
++    foreach (auto reboot_wrapper, m_mainwindow->createAutoRebootCmdWrappers()) {
++        cmd_wrapper_list.push_back(reboot_wrapper);
++    }
+ 
+     return cmd_wrapper_list;
+ }
+@@ -104,7 +106,9 @@ CmdWrapperSPList ReadBackWidget::createAutoRBCmdWrapperList()
+         cmd_wrapper_list.push_back(cmd_wrapper);
+     }
+ 
+-    cmd_wrapper_list.push_back(m_mainwindow->createWDTCmdWrapper());
++    foreach (auto reboot_wrapper, m_mainwindow->createAutoRebootCmdWrappers()) {
++        cmd_wrapper_list.push_back(reboot_wrapper);
++    }
+ 
+     return cmd_wrapper_list;
+ }
+diff --git a/UI/Src/WriteMemoryWidget.cpp b/UI/Src/WriteMemoryWidget.cpp
+index 8ba1d0d..75919d7 100644
+--- a/UI/Src/WriteMemoryWidget.cpp
++++ b/UI/Src/WriteMemoryWidget.cpp
+@@ -111,7 +111,7 @@ void WriteMemoryWidget::on_toolButton_writeMemory_clicked()
+     }
+     m_mainwindow->setupBeforeCmdOperation(getConnStage());
+     m_mainwindow->addCmdWrapper(this->createCmdWrapper());
+-    m_mainwindow->addCmdWrapper(m_mainwindow->createWDTCmdWrapper());
++    m_mainwindow->addCmdWrapper(m_mainwindow->createAutoRebootCmdWrappers());
+     m_mainwindow->startCmd(tr("Write Memory Ok"));
+ }
+ 

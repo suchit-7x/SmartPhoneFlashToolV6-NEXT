@@ -1,0 +1,305 @@
+diff --git a/Conn/BromSocIdHook.cpp b/Conn/BromSocIdHook.cpp
+index daec0ec..6984efb 100644
+--- a/Conn/BromSocIdHook.cpp
++++ b/Conn/BromSocIdHook.cpp
+@@ -83,6 +83,12 @@ QByteArray g_capturedSocId;
+ bool g_patchFailed = false;
+ bool g_blockE0 = false;
+ bool g_e0Intercepted = false;
++bool g_preloader = false;
++bool g_autoArmed = false;
++bool g_protocolResolved = false;
++bool g_expectA0Reply = false;
++bool g_expectFeReply = false;
++void *g_handshakeContext = nullptr;
+ QString g_lastError;
+ int g_debugWrites = 0;
+ int g_debugReads = 0;
+@@ -781,12 +787,51 @@ int __fastcall hookReadWrapper(void *self, void *dummy, unsigned char *buf, int
+                      result > 0 ? buf[0] : 0, result > 1 ? buf[1] : 0,
+                      result > 2 ? buf[2] : 0, result > 3 ? buf[3] : 0);
+             }
+-            consumeReadLocked(self, buf, result);
+-            if (g_state == CaptureState::FollowupPending) {
+-                do_followup = true;
+-                context = g_deviceContext;
+-                soc_id = g_pendingSocId;
+-                g_state = CaptureState::Processing;
++            const quint8 first = static_cast<quint8>(buf[0]);
++            if (g_autoArmed && self == g_handshakeContext &&
++                    (g_expectA0Reply || g_expectFeReply)) {
++                if (g_expectA0Reply) {
++                    if (first == 0x5F) {
++                        g_expectA0Reply = false;
++                        g_protocolResolved = true;
++                        g_preloader = false;
++                        LOGI("wire handshake: 0xA0 -> 0x5F, BROM port confirmed");
++                    } else if (first == 0x52) {
++                        g_expectA0Reply = false;
++                        g_expectFeReply = false;
++                        g_protocolResolved = true;
++                        g_preloader = true;
++                        g_state = CaptureState::Idle;
++                        g_accum.clear();
++                        g_pendingSocId.clear();
++                        LOGI("wire handshake: 0xA0 -> READY, preloader port confirmed; "
++                             "automatic SoC-ID cert mint/use and 0xE0 suppressed");
++                    }
++                } else if (g_expectFeReply) {
++                    g_expectFeReply = false;
++                    if (first != 0xFE) {
++                        g_protocolResolved = true;
++                        g_preloader = true;
++                        g_state = CaptureState::Idle;
++                        g_accum.clear();
++                        g_pendingSocId.clear();
++                        LOGI("wire handshake: 0xFE -> 0x%02x (preloader version), "
++                             "preloader port confirmed; automatic SoC-ID cert mint/use "
++                             "and 0xE0 suppressed", static_cast<unsigned int>(first));
++                    } else if (!g_preloader) {
++                        g_protocolResolved = true;
++                        LOGI("wire handshake: 0xFE -> 0xFE, BROM port confirmed");
++                    }
++                }
++            }
++            if (g_autoArmed && !g_preloader) {
++                consumeReadLocked(self, buf, result);
++                if (g_state == CaptureState::FollowupPending) {
++                    do_followup = true;
++                    context = g_deviceContext;
++                    soc_id = g_pendingSocId;
++                    g_state = CaptureState::Processing;
++                }
+             }
+         }
+         if (do_followup) {
+@@ -803,21 +848,36 @@ int __fastcall hookWriteWrapper(void *self, void *dummy,
+     if (!patch || !patch->original_write) {
+         return -1;
+     }
+-    if (buf && len == 1 && static_cast<quint8>(buf[0]) == 0xE0) {
++    if (buf && len == 1) {
++        const quint8 cmd = static_cast<quint8>(buf[0]);
+         std::lock_guard<std::mutex> lock(g_mutex);
+-        if (g_blockE0 || !g_captured) {
+-            g_e0Intercepted = true;
+-            if (g_lastError.isEmpty()) {
+-                g_patchFailed = true;
+-                g_lastError = QStringLiteral(
+-                        "SPFlash cannot mint a target-specific cert package for this device: "
+-                        "automatic SoC-ID cert was not completed before 0xE0. "
+-                        "No 0xE0 was sent. Supply a cert manually in Security Mode > "
+-                        "Certification File.");
++        if (g_autoArmed && cmd == 0xE0) {
++            if (g_preloader) {
++                LOGI("hook BROM write: preloader session, blocked 0xE0 (no cert used)");
++                return -1;
+             }
+-            LOGI("hook BROM write: BLOCKED 0xE0 before send (state=%d): %s",
+-                 static_cast<int>(g_state), qPrintable(g_lastError));
+-            return -1;
++            if (g_blockE0 || !g_captured) {
++                g_e0Intercepted = true;
++                if (g_lastError.isEmpty()) {
++                    g_patchFailed = true;
++                    g_lastError = QStringLiteral(
++                            "SPFlash cannot mint a target-specific cert package for this device: "
++                            "automatic SoC-ID cert was not completed before 0xE0. "
++                            "No 0xE0 was sent. Supply a cert manually in Security Mode > "
++                            "Certification File.");
++                }
++                LOGI("hook BROM write: BLOCKED 0xE0 before send (state=%d): %s",
++                     static_cast<int>(g_state), qPrintable(g_lastError));
++                return -1;
++            }
++        }
++        if (g_autoArmed && cmd == 0xA0 && !g_protocolResolved &&
++                g_state == CaptureState::Idle) {
++            g_expectA0Reply = true;
++            g_handshakeContext = self;
++        } else if (g_autoArmed && cmd == 0xFE && !g_preloader) {
++            g_expectFeReply = true;
++            g_handshakeContext = self;
+         }
+     }
+     const int result = patch->original_write(self, dummy, buf, len, timeout);
+@@ -833,7 +893,7 @@ int __fastcall hookWriteWrapper(void *self, void *dummy,
+                  len > 0 ? buf[0] : 0, len > 1 ? buf[1] : 0,
+                  len > 2 ? buf[2] : 0, len > 3 ? buf[3] : 0);
+         }
+-        if (len == 1 && g_state == CaptureState::Idle) {
++        if (g_autoArmed && len == 1 && g_state == CaptureState::Idle && !g_preloader) {
+             if (buf[0] == 0xFD) {
+                 g_deviceContext = self;
+                 g_accum.clear();
+@@ -974,6 +1034,12 @@ bool BromSocIdHook::install(const QString &out_cert_path,
+         g_patchFailed = false;
+         g_blockE0 = true;
+         g_e0Intercepted = false;
++        g_autoArmed = true;
++        g_preloader = false;
++        g_protocolResolved = false;
++        g_expectA0Reply = false;
++        g_expectFeReply = false;
++        g_handshakeContext = nullptr;
+         g_lastError.clear();
+         g_debugWrites = 0;
+         g_debugReads = 0;
+@@ -1028,6 +1094,32 @@ bool BromSocIdHook::install(const QString &out_cert_path,
+     return true;
+ }
+ 
++void BromSocIdHook::beginSession()
++{
++    std::lock_guard<std::mutex> lock(g_mutex);
++    g_autoArmed = false;
++    g_preloader = false;
++    g_protocolResolved = false;
++    g_expectA0Reply = false;
++    g_expectFeReply = false;
++    g_handshakeContext = nullptr;
++    g_e0Intercepted = false;
++    g_patchFailed = false;
++    g_captured = false;
++    g_capturedSocId.clear();
++    g_blockE0 = true;
++    g_lastError.clear();
++    g_debugWrites = 0;
++    g_debugReads = 0;
++    g_hwcode = -1;
++    g_hwcodeValid = false;
++    g_pendingSocId.clear();
++    g_lastTimeout = 2000;
++    g_state = CaptureState::Idle;
++    g_deviceContext = nullptr;
++    g_accum.clear();
++}
++
+ bool BromSocIdHook::wasCaptured()
+ {
+     std::lock_guard<std::mutex> lock(g_mutex);
+@@ -1052,6 +1144,12 @@ bool BromSocIdHook::e0Blocked()
+     return g_e0Intercepted;
+ }
+ 
++bool BromSocIdHook::detectedPreloader()
++{
++    std::lock_guard<std::mutex> lock(g_mutex);
++    return g_preloader;
++}
++
+ QString BromSocIdHook::lastError()
+ {
+     std::lock_guard<std::mutex> lock(g_mutex);
+diff --git a/Conn/BromSocIdHook.h b/Conn/BromSocIdHook.h
+index 9ceeed0..351e5a4 100644
+--- a/Conn/BromSocIdHook.h
++++ b/Conn/BromSocIdHook.h
+@@ -16,10 +16,15 @@ public:
+     static bool install(const QString &out_cert_path,
+                         QString *error = nullptr);
+ 
++    // Reset transient hook state for every connection attempt, even when the
++    // automatic path is not armed (manual cert sessions must not inherit it).
++    static void beginSession();
++
+     static bool wasCaptured();
+     static QByteArray capturedSocId();
+     static bool patchFailed();
+     static bool e0Blocked();
++    static bool detectedPreloader();
+     static QString lastError();
+ 
+ private:
+diff --git a/Conn/Connection.cpp b/Conn/Connection.cpp
+index ab80029..920c844 100644
+--- a/Conn/Connection.cpp
++++ b/Conn/Connection.cpp
+@@ -60,6 +60,22 @@ void upsertRootLeaf(QString *xml, const QString &name, const QString &value)
+     }
+ }
+ 
++// USB identity reported by the device (not the driver friendly name, which is
++// localized and can be renamed). MediaTek BROM enumerates as VID_0E8D&PID_0003
++// and the preloader VCOM interface as VID_0E8D&PID_2000. The A0/FE wire
++// handshake in BromSocIdHook remains the final authority.
++bool usbIdIndicatesPreloader(const QByteArray &link)
++{
++    const QString text = QString::fromLocal8Bit(link);
++    return text.contains(QStringLiteral("vid_0e8d&pid_2000"), Qt::CaseInsensitive);
++}
++
++bool usbIdIndicatesBrom(const QByteArray &link)
++{
++    const QString text = QString::fromLocal8Bit(link);
++    return text.contains(QStringLiteral("vid_0e8d&pid_0003"), Qt::CaseInsensitive);
++}
++
+ } // namespace
+ 
+ Connection::Connection(const std::shared_ptr<ConnectionArgs> conn_args,
+@@ -99,6 +115,7 @@ void Connection::connect()
+     m_bootctrl_partition.clear();
+     m_active_slot.clear();
+     m_is_preloader = false;
++    BromSocIdHook::beginSession();
+     if (!m_generated_cert_path.isEmpty()) {
+         QFile::remove(m_generated_cert_path);
+         m_generated_cert_path.clear();
+@@ -107,15 +124,26 @@ void Connection::connect()
+     scan_com_port();
+     LOGI("scan device succeed, symbolic_link: %s", m_symbolic_link);
+ 
+-    // Preloader connections are not BROM: never mint or supply a cert there.
+-    // Automatic SoC-ID capture/minting is restricted to BROM sessions only.
+-    const QString link = QString::fromLocal8Bit(m_symbolic_link);
+-    m_is_preloader = link.contains(QStringLiteral("preloader"), Qt::CaseInsensitive);
++    // Do not use the driver friendly name: it is localized/renamable. Use the
++    // device-reported USB VID/PID, and arm the automatic SoC-ID path only for
++    // the BROM USB ID. BromSocIdHook additionally verifies the actual A0/FE
++    // handshake on the wire and suppresses everything if it sees a preloader.
++    const QByteArray link(m_symbolic_link);
++    m_is_preloader = usbIdIndicatesPreloader(link);
++    const bool brom_usb_id = usbIdIndicatesBrom(link);
+     if (m_is_preloader) {
+         m_soc_id_source = QStringLiteral("preloader-skipped");
+-        LOGI("preloader port detected; automatic SoC-ID cert mint/use and capture skipped");
+-    } else {
++        LOGI("preloader USB id VID_0E8D&PID_2000 detected in %s; automatic SoC-ID cert mint/use and capture skipped",
++             m_symbolic_link);
++    } else if (brom_usb_id) {
+         prepare_soc_id_cert();
++    } else {
++        m_soc_id_source = QStringLiteral("usb-id-unknown");
++        LOGI("unknown USB id in symbolic link %s; automatic SoC-ID cert mint/use disabled",
++             m_symbolic_link);
++        if (!m_conn_args->get_cert_file().isEmpty()) {
++            prepare_soc_id_cert();
++        }
+     }
+ 
+     m_da_hw_info.clear();
+@@ -343,11 +371,21 @@ void Connection::conn_brom()
+                                                 m_conn_args->get_auth_file(),
+                                                 m_is_preloader ? QString() : cert_file,
+                                                 &cbs);
+-    const bool hook_patch_failed = m_is_preloader
++    // The wire handshake in BromSocIdHook is authoritative: a READY reply to
++    // 0xA0 or a preloader version reply to 0xFE means this is not BROM even if
++    // the USB-id hint said otherwise.
++    const bool hook_preloader = BromSocIdHook::detectedPreloader();
++    if (hook_preloader && !m_is_preloader) {
++        m_is_preloader = true;
++        m_soc_id_source = QStringLiteral("preloader-skipped");
++        LOGI("wire handshake reported a preloader; automatic SoC-ID cert mint/use and capture disabled");
++    }
++    const bool protocol_preloader = m_is_preloader;
++    const bool hook_patch_failed = protocol_preloader
+             ? false
+             : BromSocIdHook::patchFailed();
+     const QString hook_error = hook_patch_failed ? BromSocIdHook::lastError() : QString();
+-    const bool automatic_capture = !m_is_preloader &&
++    const bool automatic_capture = !protocol_preloader &&
+             m_conn_args->get_cert_file().isEmpty() &&
+             m_conn_args->get_soc_id().isEmpty() && m_conn_args->get_soc_id_file().isEmpty();
+     if (hook_patch_failed) {

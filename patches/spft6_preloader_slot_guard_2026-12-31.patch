@@ -1,0 +1,207 @@
+diff --git a/Conn/Connection.cpp b/Conn/Connection.cpp
+index 05a0372..ab80029 100644
+--- a/Conn/Connection.cpp
++++ b/Conn/Connection.cpp
+@@ -98,11 +98,25 @@ void Connection::connect()
+     m_soc_id_source.clear();
+     m_bootctrl_partition.clear();
+     m_active_slot.clear();
++    m_is_preloader = false;
++    if (!m_generated_cert_path.isEmpty()) {
++        QFile::remove(m_generated_cert_path);
++        m_generated_cert_path.clear();
++    }
+ 
+     scan_com_port();
+     LOGI("scan device succeed, symbolic_link: %s", m_symbolic_link);
+ 
+-    prepare_soc_id_cert();
++    // Preloader connections are not BROM: never mint or supply a cert there.
++    // Automatic SoC-ID capture/minting is restricted to BROM sessions only.
++    const QString link = QString::fromLocal8Bit(m_symbolic_link);
++    m_is_preloader = link.contains(QStringLiteral("preloader"), Qt::CaseInsensitive);
++    if (m_is_preloader) {
++        m_soc_id_source = QStringLiteral("preloader-skipped");
++        LOGI("preloader port detected; automatic SoC-ID cert mint/use and capture skipped");
++    } else {
++        prepare_soc_id_cert();
++    }
+ 
+     m_da_hw_info.clear();
+ 
+@@ -320,15 +334,21 @@ void Connection::conn_brom()
+         m_conn_args->get_brom_conn_options().toStdString().c_str(),
+         m_conn_args->get_auth_file().toStdString().c_str(),
+         cert_file.toStdString().c_str());
++    if (m_is_preloader) {
++        LOGI("preloader session: no automatic cert mint/use and no hook state checks");
++    }
+     ZHRESULT hresult = CFlashToolAPI::cflashtool_connect_device(m_hsession,
+                                                 m_symbolic_link,
+                                                 m_conn_args->get_brom_conn_options(),
+                                                 m_conn_args->get_auth_file(),
+-                                                cert_file,
++                                                m_is_preloader ? QString() : cert_file,
+                                                 &cbs);
+-    const bool hook_patch_failed = BromSocIdHook::patchFailed();
++    const bool hook_patch_failed = m_is_preloader
++            ? false
++            : BromSocIdHook::patchFailed();
+     const QString hook_error = hook_patch_failed ? BromSocIdHook::lastError() : QString();
+-    const bool automatic_capture = m_conn_args->get_cert_file().isEmpty() &&
++    const bool automatic_capture = !m_is_preloader &&
++            m_conn_args->get_cert_file().isEmpty() &&
+             m_conn_args->get_soc_id().isEmpty() && m_conn_args->get_soc_id_file().isEmpty();
+     if (hook_patch_failed) {
+         LOGE("automatic SoC-ID cert generation failed: %s", qPrintable(hook_error));
+@@ -595,77 +615,23 @@ bool Connection::setActiveSlot(BootCtrl::Slot slot,
+         return true;
+     }
+ 
+-    const QByteArray payload = BootCtrl::buildWritePayload(bootctrl, slot);
+-    if (payload.size() != BootCtrl::kWriteSize) {
+-        if (error) {
+-            *error = QStringLiteral("failed to build 0x820-byte BootControl payload");
+-        }
+-        return false;
+-    }
+-    const QByteArray updated_struct = payload.mid(BootCtrl::kOffset, BootCtrl::kStructSize);
+-
+-    WritePartitionCmdXML write_cmd;
+-    write_cmd.setPartition(partition);
+-    write_cmd.setFileType(FILE_TYPE::MEMORY_FILE);
+-    write_cmd.setMemInfo(QString::number(reinterpret_cast<quint64>(payload.constData()), 16),
+-                         QString::number(payload.size(), 16));
+-    const QString write_xml = write_cmd.toCmdString();
+-    LOGI("writing active boot slot %s to %s: current=%s payload_size=0x%x "
+-         "bootctrl_offset=0x%x new_suffix=%s new_slot0=0x%04x new_slot1=0x%04x new_crc=0x%08x",
+-         qPrintable(desired_name), qPrintable(partition),
+-         qPrintable(BootCtrl::slotName(current)),
+-         static_cast<unsigned int>(payload.size()),
+-         static_cast<unsigned int>(BootCtrl::kOffset),
+-         qPrintable(QString::fromLatin1(updated_struct.left(4).toHex())),
+-         static_cast<unsigned int>(static_cast<quint8>(updated_struct.at(12)) |
+-                                   (static_cast<quint16>(static_cast<quint8>(updated_struct.at(13))) << 8)),
+-         static_cast<unsigned int>(static_cast<quint8>(updated_struct.at(14)) |
+-                                   (static_cast<quint16>(static_cast<quint8>(updated_struct.at(15))) << 8)),
+-         static_cast<unsigned int>(static_cast<quint8>(updated_struct.at(28)) |
+-                                   (static_cast<quint32>(static_cast<quint8>(updated_struct.at(29))) << 8) |
+-                                   (static_cast<quint32>(static_cast<quint8>(updated_struct.at(30))) << 16) |
+-                                   (static_cast<quint32>(static_cast<quint8>(updated_struct.at(31))) << 24)));
+-
+-    QString write_error;
+-    if (!executeRawCommand(write_cmd.getCmdName(), write_xml, callbacks, &write_error)) {
+-        if (error) {
+-            *error = QStringLiteral("BootControl write to %1 failed: %2")
+-                    .arg(partition, write_error);
+-        }
+-        return false;
+-    }
+-
+-    QByteArray verified;
+-    QString verify_error;
+-    if (readBootControlFromPartition(partition, callbacks, &verified, &verify_error)) {
+-        const BootCtrl::Slot verified_slot = BootCtrl::activeSlot(verified);
+-        m_bootctrl_partition = partition;
+-        m_active_slot = BootCtrl::slotName(verified_slot);
+-        if (verified_slot != slot) {
+-            if (error) {
+-                *error = QStringLiteral("BootControl write completed but readback active slot is %1, expected %2")
+-                        .arg(m_active_slot, desired_name);
+-            }
+-            injectDaInfoLeaves();
+-            return false;
+-        }
+-        LOGI("verified active boot slot after write: %s (%s)",
+-             qPrintable(m_active_slot), qPrintable(partition));
+-    } else {
+-        LOGW("BootControl readback verification after write failed: %s", qPrintable(verify_error));
+-        m_bootctrl_partition = partition;
+-        m_active_slot = desired_name;
+-    }
+-
+-    injectDaInfoLeaves();
+-    if (m_cmd_callback) {
+-        CB_DA_CONNECTED_FUNC da_connected_func = m_cmd_callback->getCBDAConnect();
+-        if (da_connected_func) {
+-            da_connected_func(m_da_hw_info);
+-        }
+-    }
+-    LOGI("active boot slot set to %s in %s", qPrintable(desired_name), qPrintable(partition));
+-    return true;
++    // Fail closed. A raw CMD:WRITE-PARTITION of misc/para is rejected at
++    // CMD:END with "Security deny [misc] Signature(Entity) invalid." after the
++    // DA has already erased/zeroed the partition. Do not attempt that write
++    // until an authenticated slot-change path or a verified DA policy patch is
++    // available and hardware-validated.
++    if (error) {
++        *error = QStringLiteral(
++                "active boot slot change is disabled: this DA rejects unsigned "
++                "misc/para writes with \"Security deny [misc] Signature(Entity) invalid.\" "
++                "and zeroes the partition before rejecting at CMD:END. Use the OS/fastboot "
++                "slot switch until an authenticated write path is available.");
++    }
++    LOGW("refusing active slot write to %s: current=%s requested=%s; "
++         "raw misc/para writes are unsafe on this DA",
++         qPrintable(partition), qPrintable(BootCtrl::slotName(current)),
++         qPrintable(desired_name));
++    return false;
+ }
+ 
+ #ifdef _WIN32
+diff --git a/Conn/Connection.h b/Conn/Connection.h
+index 077391a..e5d7a77 100644
+--- a/Conn/Connection.h
++++ b/Conn/Connection.h
+@@ -75,6 +75,7 @@ private:
+     CONN_END_STAGE m_connected_stage;
+ 
+     char m_symbolic_link[COM_PORT_NAME_MAX_LENGTH] = {0};
++    bool m_is_preloader = false;
+     QString m_da_hw_info;
+     QByteArray m_soc_id;
+     QString m_soc_id_source;
+diff --git a/UI/Src/MainWindow.cpp b/UI/Src/MainWindow.cpp
+index ad2ee1d..bbc8c1f 100644
+--- a/UI/Src/MainWindow.cpp
++++ b/UI/Src/MainWindow.cpp
+@@ -589,30 +589,17 @@ void MainWindow::triggerSetActiveSlot(bool slot_b)
+     }
+     const BootCtrl::Slot slot = slot_b ? BootCtrl::Slot::B : BootCtrl::Slot::A;
+     const QString slot_name = BootCtrl::slotName(slot);
+-    const int ret = Utils::flashtool_message_box(
+-                this, nullptr, QUESTION_MSGBOX,
++    Utils::flashtool_message_box(
++                this, nullptr, WARNING_MSGBOX,
+                 tr("Set Active Boot Slot"),
+-                tr("Write BootControl to set the active boot slot to %1?\n\n"
+-                   "This writes 0x820 bytes to the detected misc/para partition: "
+-                   "bytes 0x0-0x7ff are zeroed and BootControl metadata at 0x800 is updated. "
+-                   "The selected slot takes effect on the next boot.")
++                tr("Active boot slot change is disabled.\n\n"
++                   "This DA rejects unsigned misc/para writes with \"Security deny [misc] "
++                   "Signature(Entity) invalid.\" and zeroes the partition before rejecting at "
++                   "CMD:END. The request for slot %1 was not sent. Use the OS/fastboot slot "
++                   "switch until an authenticated write path is available.")
+                 .arg(slot_name),
+-                tr("Set Slot %1").arg(slot_name), STRING_CANCEL);
+-    if (ret != 0) {
+-        return;
+-    }
+-    setupBeforeCmdOperation(CONN_END_STAGE::SECOND_DA_STAGE);
+-    m_backgroundworker->AddCustomJob([slot](const std::shared_ptr<Connection> &conn,
+-                                            const callback_transfer_t *callbacks) {
+-        QString error;
+-        if (!conn->setActiveSlot(slot, callbacks, &error)) {
+-            THROW_APP_EXCEPTION(E_ERROR, error)
+-        }
+-    });
+-    if (ui->bromConnSettingWidget->isAutoRebootEnabled()) {
+-        this->addCmdWrapper(createAutoRebootCmdWrappers());
+-    }
+-    this->startCmd(tr("Set Active Slot %1").arg(slot_name));
++                STRING_OK);
++    LOGW("Set Slot %s refused: raw misc/para write is unsafe on this DA", qPrintable(slot_name));
+ }
+ 
+ void MainWindow::slot_set_active_slot_a()

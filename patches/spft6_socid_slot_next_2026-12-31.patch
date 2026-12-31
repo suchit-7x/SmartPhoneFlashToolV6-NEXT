@@ -1,0 +1,1111 @@
+diff --git a/Conn/BootCtrl.cpp b/Conn/BootCtrl.cpp
+new file mode 100644
+index 0000000..e2ed178
+--- /dev/null
++++ b/Conn/BootCtrl.cpp
+@@ -0,0 +1,127 @@
++#include "BootCtrl.h"
++
++namespace {
++
++const quint32 kBootCtrlMagic = 0x42414342u;
++const int kSlot0Offset = 12;
++const int kSlotStride = 2;
++const int kReservedOffset = 20;
++const int kCrcOffset = 28;
++
++} // namespace
++
++quint16 BootCtrl::readLe16(const QByteArray &data, int offset)
++{
++    return static_cast<quint16>(static_cast<quint8>(data.at(offset))) |
++            (static_cast<quint16>(static_cast<quint8>(data.at(offset + 1))) << 8);
++}
++
++quint32 BootCtrl::readLe32(const QByteArray &data, int offset)
++{
++    return static_cast<quint32>(static_cast<quint8>(data.at(offset))) |
++            (static_cast<quint32>(static_cast<quint8>(data.at(offset + 1))) << 8) |
++            (static_cast<quint32>(static_cast<quint8>(data.at(offset + 2))) << 16) |
++            (static_cast<quint32>(static_cast<quint8>(data.at(offset + 3))) << 24);
++}
++
++void BootCtrl::writeLe16(QByteArray *data, int offset, quint16 value)
++{
++    (*data)[offset] = static_cast<char>(value & 0xFF);
++    (*data)[offset + 1] = static_cast<char>((value >> 8) & 0xFF);
++}
++
++void BootCtrl::writeLe32(QByteArray *data, int offset, quint32 value)
++{
++    (*data)[offset] = static_cast<char>(value & 0xFF);
++    (*data)[offset + 1] = static_cast<char>((value >> 8) & 0xFF);
++    (*data)[offset + 2] = static_cast<char>((value >> 16) & 0xFF);
++    (*data)[offset + 3] = static_cast<char>((value >> 24) & 0xFF);
++}
++
++quint32 BootCtrl::computeCrc32(const char *data, int length)
++{
++    quint32 crc = 0xFFFFFFFFu;
++    for (int i = 0; i < length; ++i) {
++        crc ^= static_cast<quint8>(data[i]);
++        for (int bit = 0; bit < 8; ++bit) {
++            const quint32 mask = static_cast<quint32>(-(static_cast<qint32>(crc & 1u)));
++            crc = (crc >> 1) ^ (0xEDB88320u & mask);
++        }
++    }
++    return ~crc;
++}
++
++bool BootCtrl::parse(const QByteArray &partition_data, QByteArray *bootctrl)
++{
++    if (partition_data.size() < kOffset + kStructSize) {
++        return false;
++    }
++    const QByteArray candidate = partition_data.mid(kOffset, kStructSize);
++    if (readLe32(candidate, 4) != kBootCtrlMagic) {
++        return false;
++    }
++    const quint32 stored_crc = readLe32(candidate, kCrcOffset);
++    const quint32 computed_crc = computeCrc32(candidate.constData(), kCrcOffset);
++    if (stored_crc != computed_crc) {
++        return false;
++    }
++    if (bootctrl) {
++        *bootctrl = candidate;
++    }
++    return true;
++}
++
++BootCtrl::Slot BootCtrl::activeSlot(const QByteArray &bootctrl)
++{
++    const quint16 slot_a = readLe16(bootctrl, kSlot0Offset);
++    const quint16 slot_b = readLe16(bootctrl, kSlot0Offset + kSlotStride);
++    const quint16 priority_a = slot_a & 0x0Fu;
++    const quint16 priority_b = slot_b & 0x0Fu;
++    return priority_a >= priority_b ? Slot::A : Slot::B;
++}
++
++QString BootCtrl::slotName(Slot slot)
++{
++    return slot == Slot::B ? QStringLiteral("B") : QStringLiteral("A");
++}
++
++QByteArray BootCtrl::setActiveSlot(const QByteArray &bootctrl, Slot slot)
++{
++    QByteArray result = bootctrl;
++    if (result.size() != kStructSize) {
++        return QByteArray();
++    }
++
++    const int active_index = slot == Slot::B ? 1 : 0;
++    const int other_index = active_index == 0 ? 1 : 0;
++    const int active_offset = kSlot0Offset + active_index * kSlotStride;
++    const int other_offset = kSlot0Offset + other_index * kSlotStride;
++
++    const quint16 active_old = readLe16(result, active_offset);
++    const quint16 active_new = static_cast<quint16>((active_old & 0xFE00u) | 0x007Fu);
++    writeLe16(&result, active_offset, active_new);
++
++    const quint16 other_old = readLe16(result, other_offset);
++    const quint16 other_new = static_cast<quint16>((other_old & ~0x000Fu) | 0x000Eu);
++    writeLe16(&result, other_offset, other_new);
++
++    result[0] = '_';
++    result[1] = slot == Slot::B ? 'b' : 'a';
++    result[2] = '\0';
++    result[3] = '\0';
++
++    const quint32 crc = computeCrc32(result.constData(), kCrcOffset);
++    writeLe32(&result, kCrcOffset, crc);
++    return result;
++}
++
++QByteArray BootCtrl::buildWritePayload(const QByteArray &bootctrl, Slot slot)
++{
++    const QByteArray updated = setActiveSlot(bootctrl, slot);
++    if (updated.size() != kStructSize) {
++        return QByteArray();
++    }
++    QByteArray payload(kWriteSize, '\0');
++    payload.replace(kOffset, kStructSize, updated);
++    return payload;
++}
+diff --git a/Conn/BootCtrl.h b/Conn/BootCtrl.h
+new file mode 100644
+index 0000000..36a0299
+--- /dev/null
++++ b/Conn/BootCtrl.h
+@@ -0,0 +1,33 @@
++#ifndef BOOTCTRL_H
++#define BOOTCTRL_H
++
++#include <QByteArray>
++#include <QString>
++
++class BootCtrl
++{
++public:
++    enum class Slot {
++        A = 0,
++        B = 1
++    };
++
++    static const int kOffset = 0x800;
++    static const int kStructSize = 32;
++    static const int kWriteSize = 0x820;
++
++    static bool parse(const QByteArray &partition_data, QByteArray *bootctrl = nullptr);
++    static Slot activeSlot(const QByteArray &bootctrl);
++    static QString slotName(Slot slot);
++    static QByteArray setActiveSlot(const QByteArray &bootctrl, Slot slot);
++    static QByteArray buildWritePayload(const QByteArray &bootctrl, Slot slot);
++
++private:
++    static quint32 computeCrc32(const char *data, int length);
++    static quint16 readLe16(const QByteArray &data, int offset);
++    static quint32 readLe32(const QByteArray &data, int offset);
++    static void writeLe16(QByteArray *data, int offset, quint16 value);
++    static void writeLe32(QByteArray *data, int offset, quint32 value);
++};
++
++#endif // BOOTCTRL_H
+diff --git a/Conn/BromSocIdHook.cpp b/Conn/BromSocIdHook.cpp
+index ff73426..daec0ec 100644
+--- a/Conn/BromSocIdHook.cpp
++++ b/Conn/BromSocIdHook.cpp
+@@ -79,6 +79,7 @@ void *g_deviceContext = nullptr;
+ QByteArray g_accum;
+ QString g_outCertPath;
+ bool g_captured = false;
++QByteArray g_capturedSocId;
+ bool g_patchFailed = false;
+ bool g_blockE0 = false;
+ bool g_e0Intercepted = false;
+@@ -134,6 +135,7 @@ void failCaptureLocked(const QString &reason)
+     g_patchFailed = true;
+     g_blockE0 = true;
+     g_captured = false;
++    g_capturedSocId.clear();
+     g_lastError = QStringLiteral(
+             "SPFlash cannot mint a target-specific cert package for this device: %1. "
+             "No 0xE0 was sent. Supply a cert manually in Security Mode > "
+@@ -147,6 +149,7 @@ void blockAutomaticallyLocked(const QString &message)
+     g_patchFailed = true;
+     g_lastError = message;
+     g_captured = false;
++    g_capturedSocId.clear();
+     g_state = CaptureState::Blocked;
+     LOGE("automatic SoC-ID cert blocked: %s", qPrintable(message));
+ }
+@@ -716,6 +719,7 @@ void performE7Followup(ModulePatch *patch, void *context, const QByteArray &soc_
+     {
+         std::lock_guard<std::mutex> lock(g_mutex);
+         g_captured = true;
++        g_capturedSocId = soc_id;
+         g_patchFailed = false;
+         g_blockE0 = false;
+         g_e0Intercepted = false;
+@@ -966,6 +970,7 @@ bool BromSocIdHook::install(const QString &out_cert_path,
+         std::lock_guard<std::mutex> lock(g_mutex);
+         g_outCertPath = out_cert_path;
+         g_captured = false;
++        g_capturedSocId.clear();
+         g_patchFailed = false;
+         g_blockE0 = true;
+         g_e0Intercepted = false;
+@@ -1029,6 +1034,12 @@ bool BromSocIdHook::wasCaptured()
+     return g_captured;
+ }
+ 
++QByteArray BromSocIdHook::capturedSocId()
++{
++    std::lock_guard<std::mutex> lock(g_mutex);
++    return g_capturedSocId;
++}
++
+ bool BromSocIdHook::patchFailed()
+ {
+     std::lock_guard<std::mutex> lock(g_mutex);
+diff --git a/Conn/BromSocIdHook.h b/Conn/BromSocIdHook.h
+index 31e7c0f..9ceeed0 100644
+--- a/Conn/BromSocIdHook.h
++++ b/Conn/BromSocIdHook.h
+@@ -17,6 +17,7 @@ public:
+                         QString *error = nullptr);
+ 
+     static bool wasCaptured();
++    static QByteArray capturedSocId();
+     static bool patchFailed();
+     static bool e0Blocked();
+     static QString lastError();
+diff --git a/Conn/Connection.cpp b/Conn/Connection.cpp
+index 55c56a8..05a0372 100644
+--- a/Conn/Connection.cpp
++++ b/Conn/Connection.cpp
+@@ -11,13 +11,16 @@
+ #include <QCryptographicHash>
+ #include <QDir>
+ #include <QFile>
++#include <QStringList>
+ #include <QUuid>
+ #include "../Cmd/ICmdCallBack.h"
+ #include "../Cmd/CmdExecutor.h"
+ #include "../Cmd/CmdWrapper.h"
+ #include "../Logger/Log.h"
+ #include "../XML/CmdGenerator/GetHWInfoCmdXML.h"
++#include "../XML/CmdGenerator/ReadPartitionCmdXML.h"
+ #include "../XML/CmdGenerator/SetRuntimeParaCmdXML.h"
++#include "../XML/CmdGenerator/WritePartitionCmdXML.h"
+ #include "../Utility/OptionIniFileMgr.h"
+ #include "../Utility/Utils.h"
+ #include "../Utility/version.h"
+@@ -29,6 +32,36 @@
+ #include <QThreadPool>
+ #endif
+ 
++namespace {
++
++void upsertRootLeaf(QString *xml, const QString &name, const QString &value)
++{
++    if (!xml || xml->trimmed().isEmpty()) {
++        return;
++    }
++    const QString open_tag = QStringLiteral("<%1>").arg(name);
++    const QString close_tag = QStringLiteral("</%1>").arg(name);
++    const int start = xml->indexOf(open_tag);
++    if (start >= 0) {
++        const int end = xml->indexOf(close_tag, start + open_tag.size());
++        if (end >= 0) {
++            xml->replace(start + open_tag.size(),
++                         end - (start + open_tag.size()),
++                         value.toHtmlEscaped());
++            return;
++        }
++    }
++    const QString leaf = open_tag + value.toHtmlEscaped() + close_tag;
++    const int root_close = xml->lastIndexOf(QStringLiteral("</"));
++    if (root_close >= 0) {
++        xml->insert(root_close, leaf);
++    } else {
++        xml->append(leaf);
++    }
++}
++
++} // namespace
++
+ Connection::Connection(const std::shared_ptr<ConnectionArgs> conn_args,
+                        const std::shared_ptr<ICmdCallBack> mainwindow_callback,
+                        const std::shared_ptr<SetRuntimeParaCmdXML> p_runtime_parameter):
+@@ -61,6 +94,10 @@ void Connection::connect()
+     m_session_signature = m_conn_args->get_session_signature();
+     m_runtime_signature = m_runtime_paramter ? m_runtime_paramter->toCmdString() : QString();
+     m_connected_stage = CONN_END_STAGE::CONN_UNKNOWN;
++    m_soc_id.clear();
++    m_soc_id_source.clear();
++    m_bootctrl_partition.clear();
++    m_active_slot.clear();
+ 
+     scan_com_port();
+     LOGI("scan device succeed, symbolic_link: %s", m_symbolic_link);
+@@ -162,6 +199,8 @@ void Connection::prepare_soc_id_cert()
+     // A cert-file supplied in Security Mode is used as-is and wins over the
+     // automatic SoC-ID crafting path, even if a manual SoC ID override exists.
+     if (!configured_cert.isEmpty()) {
++        m_soc_id.clear();
++        m_soc_id_source = QStringLiteral("cert-file");
+         LOGI("cert-file supplied; using it as-is (automatic SoC-ID craft skipped)");
+         return;
+     }
+@@ -184,7 +223,10 @@ void Connection::prepare_soc_id_cert()
+             LOGE("SoC ID parse failed: %s", qPrintable(error));
+             THROW_APP_EXCEPTION(E_ERROR, error)
+         }
+-        LOGI("using manual SoC ID override (advanced mode)");
++        m_soc_id = soc_id;
++        m_soc_id_source = QStringLiteral("manual");
++        LOGI("using manual SoC ID override (advanced mode): %s",
++             qPrintable(QString::fromLatin1(m_soc_id.toHex())));
+     }
+ 
+     QByteArray initial;
+@@ -210,6 +252,8 @@ void Connection::prepare_soc_id_cert()
+             LOGE("%s", qPrintable(error));
+             THROW_APP_EXCEPTION(E_ERROR, error)
+         }
++        m_soc_id.clear();
++        m_soc_id_source = QStringLiteral("automatic");
+         LOGI("automatic SoC-ID placeholder template: %s", qPrintable(package_path));
+         initial = SocIdCertBuilder::patchCertPackage(package_path, QByteArray(32, '\0'), &error);
+         if (initial.isEmpty()) {
+@@ -326,6 +370,15 @@ void Connection::conn_brom()
+              qPrintable(refusal));
+         THROW_APP_EXCEPTION(E_ERROR, refusal)
+     }
++    if (automatic_capture) {
++        m_soc_id = BromSocIdHook::capturedSocId();
++        m_soc_id_source = m_soc_id.size() == 32
++                ? QStringLiteral("live-0xE7")
++                : QStringLiteral("automatic-unavailable");
++        LOGI("retained live SoC ID for DA HW info: source=%s hex=%s",
++             qPrintable(m_soc_id_source),
++             qPrintable(QString::fromLatin1(m_soc_id.toHex())));
++    }
+     LOGI("connect brom successed.");
+ }
+ 
+@@ -362,6 +415,7 @@ ZHRESULT Connection::conn_da()
+             std::dynamic_pointer_cast<DAGetHWInfoCmdXML>(m_conn_da_cmd_wrapper->get_cmd_xml_generator());
+     assert(sp_da_get_hw_info_cmd_xml);
+     m_da_hw_info = sp_da_get_hw_info_cmd_xml->getCmdValue();
++    readAndInjectBootInfo(&cbs.trans);
+     CB_DA_CONNECTED_FUNC da_connected_func = m_cmd_callback->getCBDAConnect();
+     if (da_connected_func) {
+         da_connected_func(m_da_hw_info);
+@@ -369,6 +423,251 @@ ZHRESULT Connection::conn_da()
+     return hresult;
+ }
+ 
++bool Connection::executeRawCommand(const QString &cmd_name, const QString &cmd_xml,
++                                   const callback_transfer_t *callbacks,
++                                   QString *error) const
++{
++    LOG("current command name: %s,\tcommand XML:\n%s",
++        qPrintable(cmd_name), cmd_xml.toStdString().c_str());
++    HRESULT hresult = CFlashToolAPI::cflashtool_execute_command(m_hsession, cmd_xml, callbacks);
++    if (FAIL(hresult)) {
++        const QString error_msg = CFlashToolAPI::cflashtool_get_last_error_msg(m_hsession);
++        LOGE("%s command execute failed, return error code: %d, error msg: %s.",
++             qPrintable(cmd_name), static_cast<int>(hresult), qPrintable(error_msg));
++        if (error) {
++            *error = error_msg.isEmpty()
++                    ? QStringLiteral("command failed with error code %1").arg(static_cast<int>(hresult))
++                    : error_msg;
++        }
++        return false;
++    }
++    LOGI("%s command execute successed.", qPrintable(cmd_name));
++    return true;
++}
++
++bool Connection::readBootControlFromPartition(const QString &part,
++                                              const callback_transfer_t *callbacks,
++                                              QByteArray *bootctrl,
++                                              QString *error) const
++{
++    try {
++        ReadPartitionCmdXML read_cmd;
++        read_cmd.setPartition(part);
++        read_cmd.setFileType(FILE_TYPE::MEMORY_FILE);
++        const QString xml = read_cmd.toCmdString();
++        QString exec_error;
++        if (!executeRawCommand(read_cmd.getCmdName(), xml, callbacks, &exec_error)) {
++            if (error) {
++                *error = exec_error;
++            }
++            return false;
++        }
++        const QByteArray raw = read_cmd.getCmdXMLData();
++        QByteArray parsed;
++        if (!BootCtrl::parse(raw, &parsed)) {
++            if (error) {
++                *error = QStringLiteral("no valid BootControl at 0x800");
++            }
++            return false;
++        }
++        if (bootctrl) {
++            *bootctrl = parsed;
++        }
++        LOGI("BootControl read from %s at offset 0x800: active_slot=%s "
++             "slot0=0x%04x slot1=0x%04x suffix=%s",
++             qPrintable(part),
++             qPrintable(BootCtrl::slotName(BootCtrl::activeSlot(parsed))),
++             static_cast<unsigned int>(static_cast<quint8>(parsed.at(12)) |
++                                       (static_cast<quint16>(static_cast<quint8>(parsed.at(13))) << 8)),
++             static_cast<unsigned int>(static_cast<quint8>(parsed.at(14)) |
++                                       (static_cast<quint16>(static_cast<quint8>(parsed.at(15))) << 8)),
++             qPrintable(QString::fromLatin1(parsed.left(4).toHex())));
++        return true;
++    } catch (const BaseException &e) {
++        if (error) {
++            *error = e.err_msg();
++        }
++    } catch (const std::exception &e) {
++        if (error) {
++            *error = QString::fromStdString(e.what());
++        }
++    } catch (...) {
++        if (error) {
++            *error = QStringLiteral("unknown read failure");
++        }
++    }
++    return false;
++}
++
++bool Connection::readBootControlFromDevice(const callback_transfer_t *callbacks,
++                                           QString *partition, QByteArray *bootctrl,
++                                           QString *error) const
++{
++    const QStringList candidates = {QStringLiteral("misc"), QStringLiteral("para")};
++    QStringList errors;
++    for (const QString &part : candidates) {
++        QString part_error;
++        if (readBootControlFromPartition(part, callbacks, bootctrl, &part_error)) {
++            if (partition) {
++                *partition = part;
++            }
++            return true;
++        }
++        errors << QStringLiteral("%1: %2").arg(part, part_error);
++    }
++    if (error) {
++        *error = errors.join(QStringLiteral("; "));
++    }
++    return false;
++}
++
++QString Connection::socIdDisplayValue() const
++{
++    if (m_soc_id.size() == 32) {
++        return QString::fromLatin1(m_soc_id.toHex());
++    }
++    if (m_soc_id_source == QStringLiteral("cert-file")) {
++        return QStringLiteral("unavailable (cert-file supplied)");
++    }
++    return QStringLiteral("unavailable");
++}
++
++void Connection::injectDaInfoLeaves()
++{
++    upsertRootLeaf(&m_da_hw_info, QStringLiteral("soc_id"), socIdDisplayValue());
++    if (m_active_slot.isEmpty()) {
++        upsertRootLeaf(&m_da_hw_info, QStringLiteral("active_slot"),
++                       QStringLiteral("unavailable"));
++    } else {
++        upsertRootLeaf(&m_da_hw_info, QStringLiteral("active_slot"), m_active_slot);
++    }
++}
++
++void Connection::readAndInjectBootInfo(const callback_transfer_t *callbacks)
++{
++    QString partition;
++    QByteArray bootctrl;
++    QString error;
++    if (readBootControlFromDevice(callbacks, &partition, &bootctrl, &error)) {
++        m_bootctrl_partition = partition;
++        m_active_slot = BootCtrl::slotName(BootCtrl::activeSlot(bootctrl));
++    } else {
++        m_bootctrl_partition.clear();
++        m_active_slot.clear();
++        LOGW("read BootControl for DA HW info failed: %s", qPrintable(error));
++    }
++    LOGI("DA HW info extra fields: soc_id_source=%s soc_id=%s active_slot=%s bootctrl_partition=%s",
++         qPrintable(m_soc_id_source), qPrintable(socIdDisplayValue()),
++         qPrintable(m_active_slot.isEmpty() ? QStringLiteral("unavailable") : m_active_slot),
++         qPrintable(m_bootctrl_partition));
++    injectDaInfoLeaves();
++}
++
++bool Connection::setActiveSlot(BootCtrl::Slot slot,
++                               const callback_transfer_t *callbacks,
++                               QString *error)
++{
++    if (m_connected_stage < CONN_END_STAGE::FIRST_DA_STAGE) {
++        if (error) {
++            *error = QStringLiteral("device is not in DA mode");
++        }
++        return false;
++    }
++
++    QString partition;
++    QByteArray bootctrl;
++    QString read_error;
++    if (!readBootControlFromDevice(callbacks, &partition, &bootctrl, &read_error)) {
++        if (error) {
++            *error = QStringLiteral("cannot read BootControl from misc/para: %1").arg(read_error);
++        }
++        return false;
++    }
++
++    const BootCtrl::Slot current = BootCtrl::activeSlot(bootctrl);
++    const QString desired_name = BootCtrl::slotName(slot);
++    if (current == slot) {
++        m_bootctrl_partition = partition;
++        m_active_slot = desired_name;
++        injectDaInfoLeaves();
++        LOGI("active boot slot already %s in %s; no write needed",
++             qPrintable(desired_name), qPrintable(partition));
++        return true;
++    }
++
++    const QByteArray payload = BootCtrl::buildWritePayload(bootctrl, slot);
++    if (payload.size() != BootCtrl::kWriteSize) {
++        if (error) {
++            *error = QStringLiteral("failed to build 0x820-byte BootControl payload");
++        }
++        return false;
++    }
++    const QByteArray updated_struct = payload.mid(BootCtrl::kOffset, BootCtrl::kStructSize);
++
++    WritePartitionCmdXML write_cmd;
++    write_cmd.setPartition(partition);
++    write_cmd.setFileType(FILE_TYPE::MEMORY_FILE);
++    write_cmd.setMemInfo(QString::number(reinterpret_cast<quint64>(payload.constData()), 16),
++                         QString::number(payload.size(), 16));
++    const QString write_xml = write_cmd.toCmdString();
++    LOGI("writing active boot slot %s to %s: current=%s payload_size=0x%x "
++         "bootctrl_offset=0x%x new_suffix=%s new_slot0=0x%04x new_slot1=0x%04x new_crc=0x%08x",
++         qPrintable(desired_name), qPrintable(partition),
++         qPrintable(BootCtrl::slotName(current)),
++         static_cast<unsigned int>(payload.size()),
++         static_cast<unsigned int>(BootCtrl::kOffset),
++         qPrintable(QString::fromLatin1(updated_struct.left(4).toHex())),
++         static_cast<unsigned int>(static_cast<quint8>(updated_struct.at(12)) |
++                                   (static_cast<quint16>(static_cast<quint8>(updated_struct.at(13))) << 8)),
++         static_cast<unsigned int>(static_cast<quint8>(updated_struct.at(14)) |
++                                   (static_cast<quint16>(static_cast<quint8>(updated_struct.at(15))) << 8)),
++         static_cast<unsigned int>(static_cast<quint8>(updated_struct.at(28)) |
++                                   (static_cast<quint32>(static_cast<quint8>(updated_struct.at(29))) << 8) |
++                                   (static_cast<quint32>(static_cast<quint8>(updated_struct.at(30))) << 16) |
++                                   (static_cast<quint32>(static_cast<quint8>(updated_struct.at(31))) << 24)));
++
++    QString write_error;
++    if (!executeRawCommand(write_cmd.getCmdName(), write_xml, callbacks, &write_error)) {
++        if (error) {
++            *error = QStringLiteral("BootControl write to %1 failed: %2")
++                    .arg(partition, write_error);
++        }
++        return false;
++    }
++
++    QByteArray verified;
++    QString verify_error;
++    if (readBootControlFromPartition(partition, callbacks, &verified, &verify_error)) {
++        const BootCtrl::Slot verified_slot = BootCtrl::activeSlot(verified);
++        m_bootctrl_partition = partition;
++        m_active_slot = BootCtrl::slotName(verified_slot);
++        if (verified_slot != slot) {
++            if (error) {
++                *error = QStringLiteral("BootControl write completed but readback active slot is %1, expected %2")
++                        .arg(m_active_slot, desired_name);
++            }
++            injectDaInfoLeaves();
++            return false;
++        }
++        LOGI("verified active boot slot after write: %s (%s)",
++             qPrintable(m_active_slot), qPrintable(partition));
++    } else {
++        LOGW("BootControl readback verification after write failed: %s", qPrintable(verify_error));
++        m_bootctrl_partition = partition;
++        m_active_slot = desired_name;
++    }
++
++    injectDaInfoLeaves();
++    if (m_cmd_callback) {
++        CB_DA_CONNECTED_FUNC da_connected_func = m_cmd_callback->getCBDAConnect();
++        if (da_connected_func) {
++            da_connected_func(m_da_hw_info);
++        }
++    }
++    LOGI("active boot slot set to %s in %s", qPrintable(desired_name), qPrintable(partition));
++    return true;
++}
++
+ #ifdef _WIN32
+ void Connection::printDriverVersion() const
+ {
+diff --git a/Conn/Connection.h b/Conn/Connection.h
+index 687db18..077391a 100644
+--- a/Conn/Connection.h
++++ b/Conn/Connection.h
+@@ -2,10 +2,12 @@
+ #define CONNECTION_H
+ 
+ #include <memory>
++#include <QByteArray>
+ #include <QString>
+ 
+ #include "../Inc/CFlashToolTypes.h"
+ #include "../Inc/Flash.Mode.Struct.h"
++#include "BootCtrl.h"
+ 
+ class ConnectionArgs;
+ class ICmdCallBack;
+@@ -34,6 +36,9 @@ public:
+     bool is_connected() const { return m_connected_stage != CONN_END_STAGE::CONN_UNKNOWN; }
+     bool can_reuse(const std::shared_ptr<ConnectionArgs> &conn_args,
+                    const QString &runtime_signature) const;
++    bool setActiveSlot(BootCtrl::Slot slot,
++                       const callback_transfer_t *callbacks,
++                       QString *error = nullptr);
+ 
+ private:
+ #ifdef _WIN32
+@@ -44,6 +49,19 @@ private:
+     void prepare_soc_id_cert();
+     void conn_brom();
+     ZHRESULT conn_da();
++    bool executeRawCommand(const QString &cmd_name, const QString &cmd_xml,
++                           const callback_transfer_t *callbacks,
++                           QString *error) const;
++    bool readBootControlFromPartition(const QString &part,
++                                      const callback_transfer_t *callbacks,
++                                      QByteArray *bootctrl,
++                                      QString *error) const;
++    bool readBootControlFromDevice(const callback_transfer_t *callbacks,
++                                   QString *partition, QByteArray *bootctrl,
++                                   QString *error) const;
++    void readAndInjectBootInfo(const callback_transfer_t *callbacks);
++    QString socIdDisplayValue() const;
++    void injectDaInfoLeaves();
+ 
+ private:
+     std::shared_ptr<ConnectionArgs> m_conn_args;
+@@ -58,6 +76,10 @@ private:
+ 
+     char m_symbolic_link[COM_PORT_NAME_MAX_LENGTH] = {0};
+     QString m_da_hw_info;
++    QByteArray m_soc_id;
++    QString m_soc_id_source;
++    QString m_bootctrl_partition;
++    QString m_active_slot;
+ };
+ 
+ #endif // CONNECTION_H
+diff --git a/Inc/CFlashToolConst.h b/Inc/CFlashToolConst.h
+index 00f8268..5ca91ea 100644
+--- a/Inc/CFlashToolConst.h
++++ b/Inc/CFlashToolConst.h
+@@ -13,7 +13,7 @@
+ #define DLCERT_WIDGET_INDEX 7
+ #define FFU_WIDGET_INDEX 8
+ 
+-#define STRING_TOOL_NAME QStringLiteral("Smart Phone Flash Tool V6")
++#define STRING_TOOL_NAME QStringLiteral("Smart Phone Flash Tool V6 NEXT")
+ #define STRING_OK QStringLiteral("&OK")
+ #define STRING_CANCEL QStringLiteral("&Cancel")
+ #define STRING_YES QStringLiteral("&Yes")
+diff --git a/SPFlashToolV6.pro b/SPFlashToolV6.pro
+index ed5cb83..e243271 100644
+--- a/SPFlashToolV6.pro
++++ b/SPFlashToolV6.pro
+@@ -60,6 +60,7 @@ SOURCES += \
+     Com/COMFinderWrapper.cpp \
+     Conn/Connection.cpp \
+     Conn/ConnectionArgs.cpp \
++    Conn/BootCtrl.cpp \
+     Conn/BromSocIdHook.cpp \
+     Conn/SocIdCertBuilder.cpp \
+     Conn/SocIdTargetMinter.cpp \
+@@ -194,6 +195,7 @@ HEADERS += \
+     Com/COMFinderWrapper.h \
+     Conn/Connection.h \
+     Conn/ConnectionArgs.h \
++    Conn/BootCtrl.h \
+     Conn/BromSocIdHook.h \
+     Conn/SocIdCertBuilder.h \
+     Conn/SocIdTargetMinter.h \
+diff --git a/UI/Forms/BromConnSettingWidget.ui b/UI/Forms/BromConnSettingWidget.ui
+index 6096ea3..b5e5de2 100644
+--- a/UI/Forms/BromConnSettingWidget.ui
++++ b/UI/Forms/BromConnSettingWidget.ui
+@@ -300,6 +300,35 @@
+         </layout>
+        </widget>
+       </item>
++      <item>
++       <widget class="QGroupBox" name="groupBox_activeSlot">
++        <property name="title">
++         <string>Active Boot Slot</string>
++        </property>
++        <layout class="QHBoxLayout" name="horizontalLayout_activeSlot">
++         <item>
++          <widget class="QPushButton" name="pushButton_setSlotA">
++           <property name="toolTip">
++            <string>Write BootControl misc/para to set active boot slot A for next boot</string>
++           </property>
++           <property name="text">
++            <string>Set Slot A</string>
++           </property>
++          </widget>
++         </item>
++         <item>
++          <widget class="QPushButton" name="pushButton_setSlotB">
++           <property name="toolTip">
++            <string>Write BootControl misc/para to set active boot slot B for next boot</string>
++           </property>
++           <property name="text">
++            <string>Set Slot B</string>
++           </property>
++          </widget>
++         </item>
++        </layout>
++       </widget>
++      </item>
+      </layout>
+     </widget>
+    </item>
+diff --git a/UI/Src/BackgroundWorker.cpp b/UI/Src/BackgroundWorker.cpp
+index eaada6a..dc44021 100644
+--- a/UI/Src/BackgroundWorker.cpp
++++ b/UI/Src/BackgroundWorker.cpp
+@@ -66,6 +66,13 @@ void BackgroundWorker::AddCmdJob(const CmdWrapperSPList jobs)
+     }
+ }
+ 
++void BackgroundWorker::AddCustomJob(CustomJob job)
++{
++    if (job) {
++        m_custom_jobs.push_back(std::move(job));
++    }
++}
++
+ void BackgroundWorker::addInteractionCmdJob(const CmdWrapperSPList jobs)
+ {
+     foreach(auto job, jobs) {
+@@ -153,6 +160,9 @@ void BackgroundWorker::run()
+         std::shared_ptr<Connection> conn = m_connection;
+ 
+         m_mainwindow_callback->setupCmdCallbackStruct(&cbs);
++        // Custom jobs can execute raw DA commands before run_one_job; keep
++        // the progress callback initialized instead of stack garbage.
++        cbs.trans.cb_op_progress = &CmdWrapper::cb_operation_process;
+ 
+ #ifdef _INTERNAL_PHONE_TRACKING_MODE
+         if (m_need_tracking_device) {
+@@ -161,6 +171,10 @@ void BackgroundWorker::run()
+         }
+ #endif
+ 
++        for (const CustomJob &job : m_custom_jobs) {
++            job(conn, &cbs.trans);
++        }
++
+         auto run_one_job = [&](const cmd_wrapper_ptr cmd_wrapper)->void {
+             assert(cmd_wrapper);
+             cmd_name = cmd_wrapper->get_cmd_xml_generator()->getCmdName();
+@@ -221,6 +235,7 @@ void BackgroundWorker::run()
+ void BackgroundWorker::resetCurrentJobStatus()
+ {
+     m_jobs.clear();
++    m_custom_jobs.clear();
+     CmdWrapper::clearSelfMap();
+     m_need_interaction = false;
+     m_interaction_finished.store(true);
+diff --git a/UI/Src/BackgroundWorker.h b/UI/Src/BackgroundWorker.h
+index af8e878..6bc7d3e 100644
+--- a/UI/Src/BackgroundWorker.h
++++ b/UI/Src/BackgroundWorker.h
+@@ -1,6 +1,7 @@
+ ﻿#ifndef BACKGROUNDWORKER_H
+ #define BACKGROUNDWORKER_H
+ 
++#include <functional>
+ #include <list>
+ #include <memory>
+ 
+@@ -14,6 +15,7 @@ class MainWindowCallBack;
+ 
+ #include "../../Cmd/CallbackTypes.h"
+ #include "../../Cmd/CmdWrapper.h"
++#include "../../Inc/Flash.Mode.Struct.h"
+ 
+ class SetRuntimeParaCmdXML;
+ 
+@@ -33,6 +35,9 @@ public:
+ 
+     void AddCmdJob(std::shared_ptr<CmdWrapper> job);
+     void AddCmdJob(const CmdWrapperSPList jobs);
++    using CustomJob = std::function<void(const std::shared_ptr<Connection> &,
++                                         const callback_transfer_t *)>;
++    void AddCustomJob(CustomJob job);
+ 
+     void addInteractionCmdJob(const CmdWrapperSPList jobs);
+ 
+@@ -61,6 +66,7 @@ private:
+     std::shared_ptr<ConnectionArgs> m_connArgs;
+     std::shared_ptr<Connection> m_connection;
+     std::list<std::shared_ptr<CmdWrapper>> m_jobs;
++    std::list<CustomJob> m_custom_jobs;
+     CmdWrapperSPList m_interaction_jobs;
+ 
+     std::shared_ptr<MainWindowCallBack> m_mainwindow_callback;
+diff --git a/UI/Src/BromConnSettingWidget.cpp b/UI/Src/BromConnSettingWidget.cpp
+index a988c82..c492e05 100644
+--- a/UI/Src/BromConnSettingWidget.cpp
++++ b/UI/Src/BromConnSettingWidget.cpp
+@@ -171,6 +171,8 @@ void BromConnSettingWidget::createConnections()
+     connect(ui->comboBox_baud_rate, &QComboBox::currentTextChanged, this, &BromConnSettingWidget::signal_update_status_port_info);
+     connect(ui->pushButton_rebootSystem, &QPushButton::clicked, this, &BromConnSettingWidget::signal_reboot_to_system);
+     connect(ui->pushButton_rebootFastboot, &QPushButton::clicked, this, &BromConnSettingWidget::signal_reboot_to_fastboot);
++    connect(ui->pushButton_setSlotA, &QPushButton::clicked, this, &BromConnSettingWidget::signal_set_active_slot_a);
++    connect(ui->pushButton_setSlotB, &QPushButton::clicked, this, &BromConnSettingWidget::signal_set_active_slot_b);
+ }
+ 
+ void BromConnSettingWidget::refreshCOMPortInfo()
+diff --git a/UI/Src/BromConnSettingWidget.h b/UI/Src/BromConnSettingWidget.h
+index 6f70675..4d65073 100644
+--- a/UI/Src/BromConnSettingWidget.h
++++ b/UI/Src/BromConnSettingWidget.h
+@@ -44,6 +44,8 @@ signals:
+     void signal_update_status_port_info();
+     void signal_reboot_to_system();
+     void signal_reboot_to_fastboot();
++    void signal_set_active_slot_a();
++    void signal_set_active_slot_b();
+ 
+ private slots:
+     void slot_com_port_changed();
+diff --git a/UI/Src/HWInfoToHTML.cpp b/UI/Src/HWInfoToHTML.cpp
+index c0f6e95..34fe60e 100644
+--- a/UI/Src/HWInfoToHTML.cpp
++++ b/UI/Src/HWInfoToHTML.cpp
+@@ -58,6 +58,16 @@ QString HWInfoToHTML::generateTableContent(const QString &text) const
+ 
+     int row_index = 0;
+ 
++    auto display_name = [](const QString &name) -> QString {
++        if (name == QStringLiteral("soc_id")) {
++            return QStringLiteral("SoC ID");
++        }
++        if (name == QStringLiteral("active_slot")) {
++            return QStringLiteral("Active Slot");
++        }
++        return name;
++    };
++
+     auto table_row_generator = [&](const QString &name, const QString &value)->void {
+         QString table_row_template = this->getTableRowTemplate(row_index++);
+         new_table += table_row_template.arg(name, value);
+@@ -75,10 +85,10 @@ QString HWInfoToHTML::generateTableContent(const QString &text) const
+                 if (sub_tree->hasChildren()) {
+                     continue;
+                 }
+-                table_row_generator(sub_tree->getName(), sub_tree->getValue());
++                table_row_generator(display_name(sub_tree->getName()), sub_tree->getValue());
+             }
+         } else {
+-            table_row_generator(sub_node->getName(), sub_node->getValue());
++            table_row_generator(display_name(sub_node->getName()), sub_node->getValue());
+         }
+     }
+     return new_table;
+diff --git a/UI/Src/MainWindow.cpp b/UI/Src/MainWindow.cpp
+index 5b9524b..ad2ee1d 100644
+--- a/UI/Src/MainWindow.cpp
++++ b/UI/Src/MainWindow.cpp
+@@ -25,8 +25,11 @@
+ #include "OptionDialog.h"
+ #include "AboutDialog.h"
+ #include "../../Conn/ConnectionArgs.h"
++#include "../../Conn/Connection.h"
++#include "../../Conn/BootCtrl.h"
+ #include "../../Cmd/MainWindowCallBack.h"
+ #include "../../Cmd/CmdWrapper.h"
++#include "../../Err/Exception.h"
+ #include "../../XML/CmdGenerator/SetRuntimeParaCmdXML.h"
+ #include "../../XML/CmdGenerator/RebootCmdXML.h"
+ #include "../../XML/CmdGenerator/SetBootModeCmdXML.h"
+@@ -574,6 +577,54 @@ void MainWindow::slot_reboot_to_fastboot()
+     triggerManualReboot(REBOOT_TARGET::FASTBOOT);
+ }
+ 
++void MainWindow::triggerSetActiveSlot(bool slot_b)
++{
++    if (m_lockui_on) {
++        return;
++    }
++    if (!isFlashXMLLoaded()) {
++        Utils::flashtool_message_box(this, nullptr, WARNING_MSGBOX,
++                                     STRING_TOOL_NAME, STRING_SELECT_FLASH_XML, STRING_OK);
++        return;
++    }
++    const BootCtrl::Slot slot = slot_b ? BootCtrl::Slot::B : BootCtrl::Slot::A;
++    const QString slot_name = BootCtrl::slotName(slot);
++    const int ret = Utils::flashtool_message_box(
++                this, nullptr, QUESTION_MSGBOX,
++                tr("Set Active Boot Slot"),
++                tr("Write BootControl to set the active boot slot to %1?\n\n"
++                   "This writes 0x820 bytes to the detected misc/para partition: "
++                   "bytes 0x0-0x7ff are zeroed and BootControl metadata at 0x800 is updated. "
++                   "The selected slot takes effect on the next boot.")
++                .arg(slot_name),
++                tr("Set Slot %1").arg(slot_name), STRING_CANCEL);
++    if (ret != 0) {
++        return;
++    }
++    setupBeforeCmdOperation(CONN_END_STAGE::SECOND_DA_STAGE);
++    m_backgroundworker->AddCustomJob([slot](const std::shared_ptr<Connection> &conn,
++                                            const callback_transfer_t *callbacks) {
++        QString error;
++        if (!conn->setActiveSlot(slot, callbacks, &error)) {
++            THROW_APP_EXCEPTION(E_ERROR, error)
++        }
++    });
++    if (ui->bromConnSettingWidget->isAutoRebootEnabled()) {
++        this->addCmdWrapper(createAutoRebootCmdWrappers());
++    }
++    this->startCmd(tr("Set Active Slot %1").arg(slot_name));
++}
++
++void MainWindow::slot_set_active_slot_a()
++{
++    triggerSetActiveSlot(false);
++}
++
++void MainWindow::slot_set_active_slot_b()
++{
++    triggerSetActiveSlot(true);
++}
++
+ std::shared_ptr<SetRuntimeParaCmdXML> MainWindow::createRuntimeParamterSetting(bool initial_dram) const
+ {
+     std::shared_ptr<SetRuntimeParaCmdXML> runtime_parameter_setting = std::make_shared<SetRuntimeParaCmdXML>();
+@@ -751,6 +802,10 @@ void MainWindow::connectSignals()
+             this, &MainWindow::slot_reboot_to_system);
+     connect(ui->bromConnSettingWidget, &BromConnSettingWidget::signal_reboot_to_fastboot,
+             this, &MainWindow::slot_reboot_to_fastboot);
++    connect(ui->bromConnSettingWidget, &BromConnSettingWidget::signal_set_active_slot_a,
++            this, &MainWindow::slot_set_active_slot_a);
++    connect(ui->bromConnSettingWidget, &BromConnSettingWidget::signal_set_active_slot_b,
++            this, &MainWindow::slot_set_active_slot_b);
+     connect(this, SIGNAL(signal_language_change(int)), this, SLOT(slot_language_changed(int)));
+     connect(m_time_label_timer, SIGNAL(timeout()), this, SLOT(slot_UpdateTimeLabel()));
+     connect(ui->tabWidget, &QTabWidget::currentChanged, this, &MainWindow::slot_current_tab_page_changed);
+diff --git a/UI/Src/MainWindow.h b/UI/Src/MainWindow.h
+index 075dd71..dcae302 100644
+--- a/UI/Src/MainWindow.h
++++ b/UI/Src/MainWindow.h
+@@ -146,6 +146,8 @@ private slots:
+     void slot_da_connected(const QString &da_conn_xml);
+     void slot_reboot_to_system();
+     void slot_reboot_to_fastboot();
++    void slot_set_active_slot_a();
++    void slot_set_active_slot_b();
+     //shortcut slots
+     void toggleEnableAdvanceMode();
+     void toggleBromAdapterWidget();
+@@ -187,6 +189,7 @@ private:
+     std::shared_ptr<ConnectionArgs> createConnSetting(CONN_END_STAGE conn_end_strage) const;
+     CmdWrapperSPList createRebootCmdWrappers(REBOOT_TARGET target) const;
+     void triggerManualReboot(REBOOT_TARGET target);
++    void triggerSetActiveSlot(bool slot_b);
+     std::shared_ptr<SetRuntimeParaCmdXML> createRuntimeParamterSetting(bool initial_dram) const;
+     std::shared_ptr<CmdWrapper> createCheckStorageLifeCycleCmdWrapper() const;
+     //functions related to command operation end
+diff --git a/UI/Src/MultiLanguageMapping.cpp b/UI/Src/MultiLanguageMapping.cpp
+index 5a3bff8..1077a93 100644
+--- a/UI/Src/MultiLanguageMapping.cpp
++++ b/UI/Src/MultiLanguageMapping.cpp
+@@ -46,8 +46,8 @@ void MultiLanguageMapping::initEngMapping()
+         {IDS_STRING_READ_BACK_PAGE_NAME, QStringLiteral("&Readback")},
+         {IDS_STRING_MEMORY_TEST_PAGE_NAME, QStringLiteral("Memory&Test")},
+         {IDS_STRING_FFU_PAGE_NAME, QStringLiteral("&Field Firmware Update")},
+-        {IDS_STRING_TOOL_NAME, QStringLiteral("Smart Phone Flash Tool V6")},
+-        {IDS_STRING_ABOUT_TOOL, QStringLiteral("About Smart Phone Flash Tool V6")},
++        {IDS_STRING_TOOL_NAME, QStringLiteral("Smart Phone Flash Tool V6 NEXT")},
++        {IDS_STRING_ABOUT_TOOL, QStringLiteral("About Smart Phone Flash Tool V6 NEXT")},
+         {IDS_STRING_DA_INFO, QStringLiteral("DA and Library Info")},
+         {IDS_STRING_COPY_RIGHT, QStringLiteral("Copyright (c) 2020-2021, MediaTek Inc. All rights reserved.")},
+         {IDS_STRING_CUSTOM_RELEASE, QStringLiteral("Comment: [Customer Release] ")},
+@@ -92,8 +92,8 @@ void MultiLanguageMapping::initZhCHMapping()
+         {IDS_STRING_READ_BACK_PAGE_NAME, QStringLiteral("回读(&R)")},
+         {IDS_STRING_MEMORY_TEST_PAGE_NAME, QStringLiteral("内存测试(&T)")},
+         {IDS_STRING_FFU_PAGE_NAME, QStringLiteral("固件升级(&F)")},
+-        {IDS_STRING_TOOL_NAME, QStringLiteral("智能手机下载工具V6")},
+-        {IDS_STRING_ABOUT_TOOL, QStringLiteral("关于智能手机下载工具V6")},
++        {IDS_STRING_TOOL_NAME, QStringLiteral("Smart Phone Flash Tool V6 NEXT")},
++        {IDS_STRING_ABOUT_TOOL, QStringLiteral("About Smart Phone Flash Tool V6 NEXT")},
+         {IDS_STRING_DA_INFO, QStringLiteral("DA 和 Library 信息")},
+         {IDS_STRING_COPY_RIGHT, QStringLiteral("版权 2020-2021 联发科技有限公司。保留所有权利。")},
+         {IDS_STRING_CUSTOM_RELEASE, QStringLiteral("备注 [客户版本] ")},
+@@ -138,8 +138,8 @@ void MultiLanguageMapping::initZhTWMapping()
+         {IDS_STRING_READ_BACK_PAGE_NAME, QStringLiteral("回讀(&R)")},
+         {IDS_STRING_MEMORY_TEST_PAGE_NAME, QStringLiteral("內存測試(&T)")},
+         {IDS_STRING_FFU_PAGE_NAME, QStringLiteral("固件升級(&F)")},
+-        {IDS_STRING_TOOL_NAME, QStringLiteral("智能手機下載工具V6")},
+-        {IDS_STRING_ABOUT_TOOL, QStringLiteral("關於智能手機下載工具V6")},
++        {IDS_STRING_TOOL_NAME, QStringLiteral("Smart Phone Flash Tool V6 NEXT")},
++        {IDS_STRING_ABOUT_TOOL, QStringLiteral("About Smart Phone Flash Tool V6 NEXT")},
+         {IDS_STRING_DA_INFO, QStringLiteral("DA 和 Library 信息")},
+         {IDS_STRING_COPY_RIGHT, QStringLiteral("版權 2020-2021, 聯發科技有限公司。保留所有權利。")},
+         {IDS_STRING_CUSTOM_RELEASE, QStringLiteral("備註 [客戶版本]")},
+diff --git a/Utility/version_def.h b/Utility/version_def.h
+index 083b3fe..a9f689b 100644
+--- a/Utility/version_def.h
++++ b/Utility/version_def.h
+@@ -25,8 +25,8 @@
+ 
+ #define  VER_FILEDESCRIPTION_STR     "SPFlashToolV6.exe"
+ #define  VER_ORIGINALFILENAME_STR    "SPFlashToolV6.exe"
+-#define  VER_PRODUCTNAME_STR         "Smart Phone Flash Tool V6"
+-#define  APP_NAME                    QStringLiteral("MediaTek Smart Phone Flash Tool V6")
++#define  VER_PRODUCTNAME_STR         "Smart Phone Flash Tool V6 NEXT"
++#define  APP_NAME                    QStringLiteral("Smart Phone Flash Tool V6 NEXT")
+ 
+ #define  VER_LEGALCOPYRIGHT_STR      "Copyright(C) 2020-2021 Mediatek Inc. All Rights Reserved"
+ 
+diff --git a/XML/CmdGenerator/ReadPartitionCmdXML.cpp b/XML/CmdGenerator/ReadPartitionCmdXML.cpp
+index 1d98c24..0dce6ee 100644
+--- a/XML/CmdGenerator/ReadPartitionCmdXML.cpp
++++ b/XML/CmdGenerator/ReadPartitionCmdXML.cpp
+@@ -60,3 +60,8 @@ QString ReadPartitionCmdXML::getCmdXMLValue() const
+ {
+     return m_target_file_assist->getCmdXMLValue();
+ }
++
++QByteArray ReadPartitionCmdXML::getCmdXMLData() const
++{
++    return m_target_file_assist->getCmdXMLData();
++}
+diff --git a/XML/CmdGenerator/ReadPartitionCmdXML.h b/XML/CmdGenerator/ReadPartitionCmdXML.h
+index cbd626c..1794f68 100644
+--- a/XML/CmdGenerator/ReadPartitionCmdXML.h
++++ b/XML/CmdGenerator/ReadPartitionCmdXML.h
+@@ -21,6 +21,7 @@ public:
+     void setFileType(FILE_TYPE file_type);
+     void setFileName(const QString &file_name);
+     QString getCmdXMLValue() const;
++    QByteArray getCmdXMLData() const;
+ 
+ private:
+     QString m_partition;
+diff --git a/XML/CmdGenerator/XMLFileAssistant.cpp b/XML/CmdGenerator/XMLFileAssistant.cpp
+index 30296b9..9f5a2b7 100644
+--- a/XML/CmdGenerator/XMLFileAssistant.cpp
++++ b/XML/CmdGenerator/XMLFileAssistant.cpp
+@@ -92,6 +92,14 @@ QString XMLTargetFileAssistant::getCmdXMLValue() const
+     return QString::fromStdString(m_xml_data.get());
+ }
+ 
++QByteArray XMLTargetFileAssistant::getCmdXMLData() const
++{
++    if (!m_xml_data) {
++        return QByteArray();
++    }
++    return QByteArray(m_xml_data.get(), XML_DATA_MAX_LENGTH);
++}
++
+ QString XMLTargetFileAssistant::getStartAddress()
+ {
+     if (!m_xml_data) {
+diff --git a/XML/CmdGenerator/XMLFileAssistant.h b/XML/CmdGenerator/XMLFileAssistant.h
+index 21815e3..84119ff 100644
+--- a/XML/CmdGenerator/XMLFileAssistant.h
++++ b/XML/CmdGenerator/XMLFileAssistant.h
+@@ -1,6 +1,7 @@
+ #ifndef SOURCEFILEASSISTANT_H
+ #define SOURCEFILEASSISTANT_H
+ 
++#include <QByteArray>
+ #include <QString>
+ #include <QMap>
+ #include <memory>
+@@ -56,6 +57,7 @@ public:
+     XMLTargetFileAssistant() {}
+ 
+     QString getCmdXMLValue() const;
++    QByteArray getCmdXMLData() const;
+ 
+ protected:
+     virtual QString getStartAddress() override;

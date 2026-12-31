@@ -1,0 +1,62 @@
+diff --git a/UI/Forms/MainWindow.ui b/UI/Forms/MainWindow.ui
+index f1327a2..849ace2 100644
+--- a/UI/Forms/MainWindow.ui
++++ b/UI/Forms/MainWindow.ui
+@@ -387,13 +387,27 @@
+            </widget>
+           </item>
+           <item row="3" column="0">
++           <widget class="QLabel" name="label_soid">
++            <property name="text">
++             <string>SoC ID</string>
++            </property>
++           </widget>
++          </item>
++          <item row="3" column="1">
++           <widget class="QLineEdit" name="lineEdit_socId">
++            <property name="placeholderText">
++             <string>64 hex chars</string>
++            </property>
++           </widget>
++          </item>
++          <item row="4" column="0">
+            <widget class="QLabel" name="label_daFile">
+             <property name="text">
+              <string>Download-Agent File</string>
+             </property>
+            </widget>
+           </item>
+-          <item row="3" column="1">
++          <item row="4" column="1">
+            <widget class="QComboBox" name="comboBox_daFilePath">
+             <property name="sizePolicy">
+              <sizepolicy hsizetype="Expanding" vsizetype="Fixed">
+@@ -406,7 +420,7 @@
+             </property>
+            </widget>
+           </item>
+-          <item row="3" column="2">
++          <item row="4" column="2">
+            <widget class="QPushButton" name="pushButton_daFile">
+             <property name="styleSheet">
+              <string notr="true">QPushButton {
+diff --git a/UI/Src/MainWindow.cpp b/UI/Src/MainWindow.cpp
+index 5f5b983..62837cf 100644
+--- a/UI/Src/MainWindow.cpp
++++ b/UI/Src/MainWindow.cpp
+@@ -487,6 +487,7 @@ std::shared_ptr<ConnectionArgs> MainWindow::createConnSetting(CONN_END_STAGE con
+     connArgs->set_flash_xml_file(ui->comboBox_flash_xml_file->currentText().trimmed());
+     connArgs->set_auth_file(ui->comboBox_authFilePath->currentText());
+     connArgs->set_cert_file(ui->comboBox_certFilePath->currentText());
++    connArgs->set_soc_id(ui->lineEdit_socId->text().trimmed());
+     if (ui->comboBox_daFilePath->isVisible() && !ui->comboBox_daFilePath->currentText().isEmpty()) {
+         connArgs->set_da_file(ui->comboBox_daFilePath->currentText());
+     }
+@@ -1011,6 +1012,7 @@ void MainWindow::refreshkMainUIEnabled()
+     ui->comboBox_flash_xml_file->setEnabled(enable);
+     ui->comboBox_authFilePath->setEnabled(enable);
+     ui->comboBox_certFilePath->setEnabled(enable);
++    ui->lineEdit_socId->setEnabled(enable);
+     ui->comboBox_daFilePath->setEnabled(enable);
+     ui->pushButton_flash_xml->setEnabled(enable);
+     ui->pushButton_authFile->setEnabled(enable);
