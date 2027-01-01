@@ -35,9 +35,7 @@ class OptionDialog;
 class AboutDialog;
 class ConnectionArgs;
 class SetRuntimeParaCmdXML;
-#ifdef _WIN32
 class ToolUpdateMgr;
-#endif
 class ProcessingDialog;
 QT_END_NAMESPACE
 

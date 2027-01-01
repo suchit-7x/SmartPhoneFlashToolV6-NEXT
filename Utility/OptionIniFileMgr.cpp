@@ -206,74 +206,80 @@ QSharedPointer<OptionIniFileMgr> OptionIniFileMgr::getInstance()
 
 void OptionIniFileMgr::loadOptionFile()
 {
+    auto readBool = [](IniItem &item, bool fallback) {
+        return item.hasKey() ? item.GetBooleanValue() : fallback;
+    };
+    auto readInt = [](IniItem &item, int fallback) {
+        return item.hasKey() ? item.GetIntValue() : fallback;
+    };
+    auto readString = [](IniItem &item, const QString &fallback) {
+        return item.hasKey() ? item.GetStringValue() : fallback;
+    };
+
     //EnableTrace section
     IniItem item("option.ini", "Trace", "EnableTrace");
-    m_enable_trace = item.GetBooleanValue();
+    m_enable_trace = readBool(item, m_enable_trace);
     item.SetItemName("CleanOlder");
-    m_clear_older = item.GetIntValue();
+    m_clear_older = readInt(item, m_clear_older);
     item.SetItemName("DALogLevel");
-    m_da_log_level = item.GetStringValue();
+    m_da_log_level = readString(item, m_da_log_level);
     item.SetItemName("DALogChannel");
-    m_da_log_channel = item.GetStringValue();
+    m_da_log_channel = readString(item, m_da_log_channel);
     item.SetItemName("LogPath");
-    if (item.hasKey()) {
-        m_log_path = item.GetStringValue();
-    } else {
-        m_log_path = QString::fromStdString(Utils::GetSpecifalFolderPath());
-    }
+    m_log_path = readString(item, QString::fromStdString(Utils::GetSpecifalFolderPath()));
 
     //Conn section
     item.SetSectionName("Conn");
     item.SetItemName("BaudRate");
-    m_baud_rate = item.GetIntValue();
+    m_baud_rate = readInt(item, m_baud_rate);
     item.SetItemName("Battery");
-    m_battery = item.GetIntValue();
+    m_battery = readInt(item, m_battery);
     item.SetItemName("PrintDriverVersion");
-    m_print_driver_version = item.GetBooleanValue();
+    m_print_driver_version = readBool(item, m_print_driver_version);
 
     //Language section
     item.SetSectionName("Language");
     item.SetItemName("CurrentLang");
-    m_language = item.GetIntValue();
+    m_language = readInt(item, m_language);
 
     //Download section
     item.SetSectionName("Download");
     item.SetItemName("DAChksum");
-    m_da_chksum_level = item.GetIntValue();
+    m_da_chksum_level = readInt(item, m_da_chksum_level);
     item.SetItemName("RiskReminder");
-    m_risk_reminder = item.GetBooleanValue();
+    m_risk_reminder = readBool(item, m_risk_reminder);
     item.SetItemName("CheckRPMB");
-    m_check_rpmb = item.GetBooleanValue();
+    m_check_rpmb = readBool(item, m_check_rpmb);
     item.SetItemName("StorageLifeCycleCheck");
-    m_check_storage_life_cycle = item.GetBooleanValue();
+    m_check_storage_life_cycle = readBool(item, m_check_storage_life_cycle);
     item.SetItemName(QStringLiteral("BootToFastMode"));
-    m_boot_to_fastmode = item.GetBooleanValue();
+    m_boot_to_fastmode = readBool(item, m_boot_to_fastmode);
 
     //DownloadScene section
     item.SetSectionName("DownloadScene");
     item.SetItemName("Format_All_Download");
-    m_fmt_all_dl = item.GetBooleanValue();
+    m_fmt_all_dl = readBool(item, m_fmt_all_dl);
     item.SetItemName("Firmware_Upgrade");
-    m_firmware_upgrade = item.GetBooleanValue();
+    m_firmware_upgrade = readBool(item, m_firmware_upgrade);
     item.SetItemName("Download_Only");
-    m_dl_only = item.GetBooleanValue();
+    m_dl_only = readBool(item, m_dl_only);
 
     //WelcomePage section
     item.SetSectionName("WelcomePage");
     item.SetItemName("ShowWelcome");
-    m_show_welcome = item.GetBooleanValue();
+    m_show_welcome = readBool(item, m_show_welcome);
 
     //CheckUpdate section
     item.SetSectionName("CheckUpdate");
     item.SetItemName("Update");
-    m_update = item.GetBooleanValue();
+    m_update = readBool(item, m_update);
 
     //ModemManager section
     item.SetSectionName("ModemManager");
     item.SetItemName("RunModemManagerCmd");
-    m_run_modemManager_cmd = item.GetBooleanValue();
+    m_run_modemManager_cmd = readBool(item, m_run_modemManager_cmd);
     item.SetItemName("CheckKernelVersion");
-    m_check_kernel_version = item.GetBooleanValue();
+    m_check_kernel_version = readBool(item, m_check_kernel_version);
 }
 
 void OptionIniFileMgr::saveOptionFile()

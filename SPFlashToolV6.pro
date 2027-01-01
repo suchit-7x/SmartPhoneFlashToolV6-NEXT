@@ -49,7 +49,8 @@ win32:LIBS += -lwinhttp -lshell32
 unix:LIBS += -L$$quote($$PWD/Libs) \
     -lflash.1.0.0 \
     -limagechecker.1.0.0 \
-    -lsla_challenge
+    -lsla_challenge \
+    -ldl
 
 SOURCES += \
     Cmd/CmdExecutor.cpp \

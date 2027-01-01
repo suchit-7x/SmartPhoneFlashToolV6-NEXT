@@ -11,6 +11,7 @@
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QStringList>
 #include <QUuid>
 #include "../Cmd/ICmdCallBack.h"
@@ -64,15 +65,95 @@ void upsertRootLeaf(QString *xml, const QString &name, const QString &value)
 // localized and can be renamed). MediaTek BROM enumerates as VID_0E8D&PID_0003
 // and the preloader VCOM interface as VID_0E8D&PID_2000. The A0/FE wire
 // handshake in BromSocIdHook remains the final authority.
-bool usbIdIndicatesPreloader(const QByteArray &link)
+#ifndef _WIN32
+QString readTrimmedFile(const QString &path)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        return QString();
+    }
+    return QString::fromLatin1(file.readAll()).trimmed().toLower();
+}
+
+QString readUsbIdFromSysfsDir(const QString &dir_path)
+{
+    QDir probe(dir_path);
+    if (!probe.exists()) {
+        return QString();
+    }
+    QString current = probe.canonicalPath();
+    for (int depth = 0; depth < 4 && !current.isEmpty(); ++depth) {
+        const QString vid = readTrimmedFile(current + QStringLiteral("/idVendor"));
+        const QString pid = readTrimmedFile(current + QStringLiteral("/idProduct"));
+        if (!vid.isEmpty() && !pid.isEmpty()) {
+            return QStringLiteral("vid_%1&pid_%2").arg(vid, pid);
+        }
+        const int slash = current.lastIndexOf(QLatin1Char('/'));
+        if (slash <= 0) {
+            break;
+        }
+        current = current.left(slash);
+    }
+    return QString();
+}
+
+QString resolveUsbIdString(const QByteArray &link)
 {
     const QString text = QString::fromLocal8Bit(link);
+    if (text.contains(QStringLiteral("vid_"), Qt::CaseInsensitive) &&
+            text.contains(QStringLiteral("pid_"), Qt::CaseInsensitive)) {
+        return text;
+    }
+
+    // Linux libflash returns symbolic links such as "COM:///dev/ttyACM0@/dev/ttyACM0@1-4".
+    QString clean = text;
+    if (clean.startsWith(QStringLiteral("COM://"), Qt::CaseInsensitive)) {
+        clean.remove(0, 6);
+    }
+#if QT_VERSION >= QT_VERSION_CHECK(5, 14, 0)
+    const QStringList parts = clean.split(QLatin1Char('@'), Qt::SkipEmptyParts);
+#else
+    const QStringList parts = clean.split(QLatin1Char('@'), QString::SkipEmptyParts);
+#endif
+    for (const QString &part : parts) {
+        if (part.contains(QLatin1Char('/'))) {
+            const QString tty_name = QFileInfo(part).fileName();
+            if (!tty_name.isEmpty()) {
+                const QString usb_id = readUsbIdFromSysfsDir(
+                        QStringLiteral("/sys/class/tty/%1/device").arg(tty_name));
+                if (!usb_id.isEmpty()) {
+                    return usb_id;
+                }
+            }
+        } else {
+            const QString usb_id = readUsbIdFromSysfsDir(
+                    QStringLiteral("/sys/bus/usb/devices/%1").arg(part));
+            if (!usb_id.isEmpty()) {
+                return usb_id;
+            }
+        }
+    }
+    return text;
+}
+#endif
+
+bool usbIdIndicatesPreloader(const QByteArray &link)
+{
+#ifdef _WIN32
+    const QString text = QString::fromLocal8Bit(link);
+#else
+    const QString text = resolveUsbIdString(link);
+#endif
     return text.contains(QStringLiteral("vid_0e8d&pid_2000"), Qt::CaseInsensitive);
 }
 
 bool usbIdIndicatesBrom(const QByteArray &link)
 {
+#ifdef _WIN32
     const QString text = QString::fromLocal8Bit(link);
+#else
+    const QString text = resolveUsbIdString(link);
+#endif
     return text.contains(QStringLiteral("vid_0e8d&pid_0003"), Qt::CaseInsensitive);
 }
 

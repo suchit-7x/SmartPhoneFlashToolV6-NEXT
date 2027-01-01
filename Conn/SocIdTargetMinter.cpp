@@ -8,10 +8,14 @@
 #include <cstring>
 #include <memory>
 
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 
 namespace {
 
@@ -188,7 +192,11 @@ void findKeyTable(const QByteArray &blob, int *base, int *slot_count)
 }
 
 struct BnApi {
+#ifdef _WIN32
     HMODULE module = nullptr;
+#else
+    void *module = nullptr;
+#endif
     BIGNUM *(*BN_new)() = nullptr;
     void (*BN_free)(BIGNUM *) = nullptr;
     BIGNUM *(*BN_bin2bn)(const unsigned char *, int, BIGNUM *) = nullptr;
@@ -217,10 +225,16 @@ struct BnApi {
     template <typename T>
     bool resolve(T &fn, const char *name, QString *error)
     {
+#ifdef _WIN32
         const FARPROC proc = GetProcAddress(module, name);
+        const char *lib_name = "libeay32.dll";
+#else
+        void *const proc = dlsym(module, name);
+        const char *lib_name = "libcrypto.so";
+#endif
         if (!proc) {
-            setError(error, QStringLiteral("libeay32.dll is missing required export %1")
-                     .arg(QString::fromLatin1(name)));
+            setError(error, QStringLiteral("%1 is missing required export %2")
+                     .arg(QString::fromLatin1(lib_name), QString::fromLatin1(name)));
             return false;
         }
         fn = reinterpret_cast<T>(proc);
@@ -229,11 +243,29 @@ struct BnApi {
 
     bool load(QString *error)
     {
+#ifdef _WIN32
         module = LoadLibraryW(L"libeay32.dll");
         if (!module) {
             setError(error, QStringLiteral("cannot load libeay32.dll for target key minting"));
             return false;
         }
+#else
+        static const char *const kCryptoLibs[] = {
+            "libcrypto.so.3",
+            "libcrypto.so",
+            "libcrypto.so.1.1"
+        };
+        for (const char *lib_name : kCryptoLibs) {
+            module = dlopen(lib_name, RTLD_LAZY | RTLD_LOCAL);
+            if (module) {
+                break;
+            }
+        }
+        if (!module) {
+            setError(error, QStringLiteral("cannot load libcrypto.so for target key minting"));
+            return false;
+        }
+#endif
         return resolve(BN_new, "BN_new", error) &&
                 resolve(BN_free, "BN_free", error) &&
                 resolve(BN_bin2bn, "BN_bin2bn", error) &&

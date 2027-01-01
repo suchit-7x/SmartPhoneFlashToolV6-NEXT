@@ -1,5 +1,6 @@
 # Build output
 _build_release/
+build.log
 *.obj
 *.pdb
 *.ilk

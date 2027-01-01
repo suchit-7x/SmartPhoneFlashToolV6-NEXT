@@ -82,6 +82,18 @@ cd /d _build_release
 nmake /NOLOGO
 ```
 
+Tested on Linux `x86_64` (Ubuntu 22.04, g++, Qt 5.15.3) with `qt5-qmake`,
+`qtbase5-dev`, `libqt5serialport5-dev`, and `libqt5xmlpatterns5-dev`:
+
+```sh
+sh make.sh release
+```
+
+On Linux, place `libflash.1.0.0.so`, `libimagechecker.1.0.0.so`,
+`libsla_challenge.so`, `tokpkg_sub7_*.bin`, `option.ini`, and the XML/XSD/udev
+files in `Libs/`. Runtime target key minting loads `libcrypto.so.3` /
+`libcrypto.so`.
+
 The build requires the stock v6.2228 `Libs/` vendor libraries and import
 libraries (`flash`, `imageChecker`, `SLA_Challenge`). Obtain them from the
 original SP Flash Tool v6.2228 distribution; they are not part of this

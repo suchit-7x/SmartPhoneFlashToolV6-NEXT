@@ -45,7 +45,9 @@
 #include "../../Com/AsyncComPortInfo.h"
 #include "../../Inc/CFlashToolConst.h"
 #include "../../ConsoleMode/Config.h"
+#ifdef _WIN32
 #include "ToolUpdate.h"
+#endif
 #include "../../Err/CFlashToolErrorCode.h"
 #include "HWInfoToHTML.h"
 #include "MultiLanguageMapping.h"

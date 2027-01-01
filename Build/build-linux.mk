@@ -11,8 +11,8 @@ set-up:
 #step2: qmake *.pro + make
 all: set-up
 	$(CDDIR) $(OUTPUT_PATH);$(PWD);$(QMAKE) $(SPFlashToolV6.SRC.Path) $(SPFlashToolV6.CCFLAGS);$(MAKE);
-	$(CP) $(SPFlashToolV6.Dependency.Files) $(OUTPUT_PATH)
-	$(CP) -R $(SPFlashToolV6.Dependency.Dirs) $(OUTPUT_PATH)
+	$(if $(strip $(SPFlashToolV6.Dependency.Files)),$(CP) $(SPFlashToolV6.Dependency.Files) $(OUTPUT_PATH))
+	$(if $(strip $(SPFlashToolV6.Dependency.Dirs)),$(CP) -R $(SPFlashToolV6.Dependency.Dirs) $(OUTPUT_PATH))
 	@echo $(BUILD_TYPE) version build pass
 
 .PHONY: clean

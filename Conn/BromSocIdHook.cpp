@@ -1,5 +1,6 @@
 #include "BromSocIdHook.h"
 
+#ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -8,6 +9,16 @@
 #include <intrin.h>
 #include <psapi.h>
 #pragma comment(lib, "psapi.lib")
+#else
+#include <dlfcn.h>
+#include <link.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include <cerrno>
+#include <cstdarg>
+#include "../Inc/Flash.Mode.API.h"
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -28,6 +39,7 @@
 
 namespace {
 
+#ifdef _WIN32
 // flash.dll transport wrappers (sha256 e9dd9e...):
 //   0x1004b870  int __thiscall read (this, void *buf, int len, int timeout)
 //   0x1004ba70  int __thiscall write(this, const void *buf, int len, int timeout)
@@ -35,24 +47,54 @@ namespace {
 // five bytes with no relative instructions, so a 5-byte JMP detour is safe.
 const DWORD kFlashReadWrapperRva = 0x0004b870;
 const DWORD kFlashWriteWrapperRva = 0x0004ba70;
+#endif
 
 const quint32 kEfuse60Addr = 0x11C10060u;
 const quint32 kEfuse120Addr = 0x11C10120u;
 const quint32 kEfuse130Addr = 0x11C10130u;
 const quint32 kEfuse10810Addr = 0x11C10810u;
 
+#ifdef _WIN32
 using ReadWrapperFn = int (__fastcall *)(void *self, void *dummy,
                                          unsigned char *buf, int len, int timeout);
 using WriteWrapperFn = int (__fastcall *)(void *self, void *dummy,
                                           const unsigned char *buf, int len, int timeout);
+#else
+using ReadWrapperFn = int (*)(void *self, unsigned char *buf, int len, int timeout);
+using WriteWrapperFn = int (*)(void *self, const unsigned char *buf, int len, int timeout);
+#endif
 
 struct ModulePatch {
+#ifdef _WIN32
     HMODULE module;
+#else
+    void *module;
+#endif
     quintptr base;
     quintptr end;
     ReadWrapperFn original_read;
     WriteWrapperFn original_write;
 };
+
+int callOriginalRead(const ModulePatch *patch, void *self,
+                     unsigned char *buf, int len, int timeout)
+{
+#ifdef _WIN32
+    return patch->original_read(self, nullptr, buf, len, timeout);
+#else
+    return patch->original_read(self, buf, len, timeout);
+#endif
+}
+
+int callOriginalWrite(const ModulePatch *patch, void *self,
+                      const unsigned char *buf, int len, int timeout)
+{
+#ifdef _WIN32
+    return patch->original_write(self, nullptr, buf, len, timeout);
+#else
+    return patch->original_write(self, buf, len, timeout);
+#endif
+}
 
 enum class CaptureState {
     Idle,
@@ -270,8 +312,8 @@ bool rawWriteAll(ModulePatch *patch, void *context, const QByteArray &data,
 {
     int offset = 0;
     while (offset < data.size()) {
-        const int written = patch->original_write(
-                context, nullptr,
+        const int written = callOriginalWrite(
+                patch, context,
                 reinterpret_cast<const unsigned char *>(data.constData() + offset),
                 data.size() - offset, timeout);
         if (written <= 0) {
@@ -291,7 +333,7 @@ bool rawReadExact(ModulePatch *patch, void *context, int length,
     while (result.size() < length) {
         unsigned char buffer[64];
         const int want = qMin(length - result.size(), static_cast<int>(sizeof(buffer)));
-        const int got = patch->original_read(context, nullptr, buffer, want, timeout);
+        const int got = callOriginalRead(patch, context, buffer, want, timeout);
         if (got <= 0) {
             *error = QStringLiteral("transport read returned %1 at %2/%3 bytes")
                     .arg(got).arg(result.size()).arg(length);
@@ -761,16 +803,28 @@ ModulePatch *findPatchForCaller(void *return_address)
             return &patch;
         }
     }
+#ifndef _WIN32
+    if (g_patches.size() == 1) {
+        return &g_patches[0];
+    }
+#endif
     return nullptr;
 }
 
+#ifdef _WIN32
 int __fastcall hookReadWrapper(void *self, void *dummy, unsigned char *buf, int len, int timeout)
 {
+    (void)dummy;
     ModulePatch *patch = findPatchForCaller(_ReturnAddress());
+#else
+int hookReadWrapper(void *self, unsigned char *buf, int len, int timeout)
+{
+    ModulePatch *patch = findPatchForCaller(__builtin_return_address(0));
+#endif
     if (!patch || !patch->original_read) {
         return -1;
     }
-    const int result = patch->original_read(self, dummy, buf, len, timeout);
+    const int result = callOriginalRead(patch, self, buf, len, timeout);
     if (result > 0 && buf) {
         bool do_followup = false;
         void *context = nullptr;
@@ -841,10 +895,17 @@ int __fastcall hookReadWrapper(void *self, void *dummy, unsigned char *buf, int 
     return result;
 }
 
+#ifdef _WIN32
 int __fastcall hookWriteWrapper(void *self, void *dummy,
                                 const unsigned char *buf, int len, int timeout)
 {
+    (void)dummy;
     ModulePatch *patch = findPatchForCaller(_ReturnAddress());
+#else
+int hookWriteWrapper(void *self, const unsigned char *buf, int len, int timeout)
+{
+    ModulePatch *patch = findPatchForCaller(__builtin_return_address(0));
+#endif
     if (!patch || !patch->original_write) {
         return -1;
     }
@@ -880,7 +941,7 @@ int __fastcall hookWriteWrapper(void *self, void *dummy,
             g_handshakeContext = self;
         }
     }
-    const int result = patch->original_write(self, dummy, buf, len, timeout);
+    const int result = callOriginalWrite(patch, self, buf, len, timeout);
     if (result > 0 && buf) {
         std::lock_guard<std::mutex> lock(g_mutex);
         if (timeout > 0) {
@@ -912,6 +973,7 @@ int __fastcall hookWriteWrapper(void *self, void *dummy,
     return result;
 }
 
+#ifdef _WIN32
 struct FlashModule {
     HMODULE module;
     BYTE *base;
@@ -1008,6 +1070,159 @@ bool patchWrapper(BYTE *function, void *hook, BYTE **trampoline_out)
     *trampoline_out = trampoline;
     return true;
 }
+#else
+struct LinuxFlashRange {
+    quintptr base = 0;
+    quintptr end = 0;
+};
+
+int collectFlashPhdr(struct dl_phdr_info *info, size_t, void *data)
+{
+    if (!info || !info->dlpi_name || !info->dlpi_name[0]) {
+        return 0;
+    }
+    if (!std::strstr(info->dlpi_name, "libflash")) {
+        return 0;
+    }
+    auto *range = static_cast<LinuxFlashRange *>(data);
+    quintptr lo = UINTPTR_MAX;
+    quintptr hi = 0;
+    for (ElfW(Half) i = 0; i < info->dlpi_phnum; ++i) {
+        const ElfW(Phdr) &ph = info->dlpi_phdr[i];
+        if (ph.p_type != PT_LOAD) {
+            continue;
+        }
+        const quintptr seg_start = static_cast<quintptr>(info->dlpi_addr + ph.p_vaddr);
+        const quintptr seg_end = seg_start + static_cast<quintptr>(ph.p_memsz);
+        if (seg_start < lo) {
+            lo = seg_start;
+        }
+        if (seg_end > hi) {
+            hi = seg_end;
+        }
+    }
+    if (lo < hi) {
+        range->base = lo;
+        range->end = hi;
+        return 1;
+    }
+    return 0;
+}
+
+bool setSlotWritable(void **slot, bool writable)
+{
+    const long page_size_raw = sysconf(_SC_PAGESIZE);
+    const quintptr page_size = page_size_raw > 0 ? static_cast<quintptr>(page_size_raw) : 4096u;
+    const quintptr start = reinterpret_cast<quintptr>(slot) & ~(page_size - 1u);
+    const quintptr end = (reinterpret_cast<quintptr>(slot + 1) + page_size - 1u) & ~(page_size - 1u);
+    const int prot = writable ? (PROT_READ | PROT_WRITE) : PROT_READ;
+    return mprotect(reinterpret_cast<void *>(start), end - start, prot) == 0;
+}
+
+bool g_ioctlPatched = false;
+
+int hookLibflashIoctl(int fd, unsigned long request, ...)
+{
+    va_list ap;
+    va_start(ap, request);
+    unsigned long arg = va_arg(ap, unsigned long);
+    va_end(ap);
+
+    const int ret = ::ioctl(fd, request, arg);
+    if (ret < 0 && (request == TIOCCBRK || request == TIOCMBIS)) {
+        const int err = errno;
+        if (err == EOPNOTSUPP || err == ENOTTY || err == EINVAL) {
+            LOGI("ignoring unsupported serial ioctl 0x%lx on fd=%d (errno=%d: %s)",
+                 request, fd, err, std::strerror(err));
+            errno = 0;
+            return 0;
+        }
+    }
+    return ret;
+}
+
+int patchLibflashIoctlPhdr(struct dl_phdr_info *info, size_t, void *)
+{
+    if (!info || !info->dlpi_name || !std::strstr(info->dlpi_name, "libflash")) {
+        return 0;
+    }
+
+    const ElfW(Dyn) *dyn = nullptr;
+    for (ElfW(Half) i = 0; i < info->dlpi_phnum; ++i) {
+        const ElfW(Phdr) &ph = info->dlpi_phdr[i];
+        if (ph.p_type == PT_DYNAMIC) {
+            dyn = reinterpret_cast<const ElfW(Dyn) *>(info->dlpi_addr + ph.p_vaddr);
+            break;
+        }
+    }
+    if (!dyn) {
+        return 0;
+    }
+
+    const char *strtab = nullptr;
+    const ElfW(Sym) *symtab = nullptr;
+    const ElfW(Rela) *jmprel = nullptr;
+    ElfW(Xword) pltrelsz = 0;
+    ElfW(Sword) pltrel_type = 0;
+
+    auto resolveDynPtr = [info](ElfW(Addr) ptr) -> ElfW(Addr) {
+        return ptr >= static_cast<ElfW(Addr)>(info->dlpi_addr)
+                ? ptr
+                : static_cast<ElfW(Addr)>(info->dlpi_addr) + ptr;
+    };
+
+    for (; dyn->d_tag != DT_NULL; ++dyn) {
+        switch (dyn->d_tag) {
+        case DT_STRTAB:
+            strtab = reinterpret_cast<const char *>(resolveDynPtr(dyn->d_un.d_ptr));
+            break;
+        case DT_SYMTAB:
+            symtab = reinterpret_cast<const ElfW(Sym) *>(resolveDynPtr(dyn->d_un.d_ptr));
+            break;
+        case DT_JMPREL:
+            jmprel = reinterpret_cast<const ElfW(Rela) *>(resolveDynPtr(dyn->d_un.d_ptr));
+            break;
+        case DT_PLTRELSZ:
+            pltrelsz = dyn->d_un.d_val;
+            break;
+        case DT_PLTREL:
+            pltrel_type = static_cast<ElfW(Sword)>(dyn->d_un.d_val);
+            break;
+        default:
+            break;
+        }
+    }
+
+    if (!strtab || !symtab || !jmprel || pltrel_type != DT_RELA || pltrelsz == 0) {
+        return 0;
+    }
+
+    const size_t count = static_cast<size_t>(pltrelsz) / sizeof(ElfW(Rela));
+    for (size_t i = 0; i < count; ++i) {
+        const ElfW(Rela) &rela = jmprel[i];
+        const unsigned long sym_idx = ELF64_R_SYM(rela.r_info);
+        const char *sym_name = strtab + symtab[sym_idx].st_name;
+        if (std::strcmp(sym_name, "ioctl") == 0) {
+            void **slot = reinterpret_cast<void **>(info->dlpi_addr + rela.r_offset);
+            if (setSlotWritable(slot, true)) {
+                *slot = reinterpret_cast<void *>(&hookLibflashIoctl);
+                g_ioctlPatched = true;
+                LOGI("patched libflash ioctl GOT slot %p -> %p", slot, *slot);
+            }
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void ensureLinuxTransportWorkaroundLocked()
+{
+    if (g_ioctlPatched) {
+        return;
+    }
+    dl_iterate_phdr(patchLibflashIoctlPhdr, nullptr);
+}
+#endif
 
 } // namespace
 
@@ -1028,6 +1243,9 @@ bool BromSocIdHook::install(const QString &out_cert_path,
 
     {
         std::lock_guard<std::mutex> lock(g_mutex);
+#ifndef _WIN32
+        ensureLinuxTransportWorkaroundLocked();
+#endif
         g_outCertPath = out_cert_path;
         g_captured = false;
         g_capturedSocId.clear();
@@ -1054,6 +1272,7 @@ bool BromSocIdHook::install(const QString &out_cert_path,
         return true;
     }
 
+#ifdef _WIN32
     const std::vector<FlashModule> modules = findFlashModules();
     if (modules.empty()) {
         setError(error, QStringLiteral("flash.dll is not loaded"));
@@ -1090,6 +1309,72 @@ bool BromSocIdHook::install(const QString &out_cert_path,
     }
     LOGI("automatic SoC-ID hook patched %u flash.dll module(s)",
          static_cast<unsigned int>(g_patches.size()));
+#else
+    Dl_info dl_info;
+    std::memset(&dl_info, 0, sizeof(dl_info));
+    const char *lib_name = "libflash.1.0.0.so";
+    if (dladdr(reinterpret_cast<void *>(&flashtool_create_session), &dl_info) != 0 &&
+            dl_info.dli_fname && dl_info.dli_fname[0]) {
+        lib_name = dl_info.dli_fname;
+    }
+    void *handle = dlopen(lib_name, RTLD_NOLOAD | RTLD_LAZY);
+    if (!handle) {
+        handle = dlopen(lib_name, RTLD_LAZY);
+    }
+    if (!handle) {
+        setError(error, QStringLiteral("cannot open %1 for TransportCom vtable hook")
+                 .arg(QString::fromLocal8Bit(lib_name)));
+        return false;
+    }
+
+    void **vtable_raw = static_cast<void **>(dlsym(handle, "_ZTV12TransportCom"));
+    void *orig_receive = dlsym(handle, "_ZN12TransportCom7receiveEPcii");
+    void *orig_send = dlsym(handle, "_ZN12TransportCom4sendEPKcii");
+    if (!vtable_raw || !orig_receive || !orig_send) {
+        setError(error, QStringLiteral("libflash.1.0.0.so is missing TransportCom symbols"));
+        return false;
+    }
+
+    void **receive_slot = nullptr;
+    void **send_slot = nullptr;
+    for (int idx = 2; idx < 24; ++idx) {
+        if (!receive_slot && vtable_raw[idx] == orig_receive) {
+            receive_slot = &vtable_raw[idx];
+        } else if (!send_slot && vtable_raw[idx] == orig_send) {
+            send_slot = &vtable_raw[idx];
+        }
+    }
+    if (!receive_slot || !send_slot) {
+        setError(error, QStringLiteral("TransportCom vtable slots for receive/send not found"));
+        return false;
+    }
+
+    if (!setSlotWritable(receive_slot, true) || !setSlotWritable(send_slot, true)) {
+        setError(error, QStringLiteral("mprotect failed for TransportCom vtable"));
+        return false;
+    }
+    *receive_slot = reinterpret_cast<void *>(&hookReadWrapper);
+    *send_slot = reinterpret_cast<void *>(&hookWriteWrapper);
+    setSlotWritable(receive_slot, false);
+    setSlotWritable(send_slot, false);
+
+    LinuxFlashRange range;
+    dl_iterate_phdr(collectFlashPhdr, &range);
+    if (range.base == 0 && dl_info.dli_fbase) {
+        range.base = reinterpret_cast<quintptr>(dl_info.dli_fbase);
+        range.end = range.base + 0x400000u;
+    }
+
+    ModulePatch patch;
+    patch.module = handle;
+    patch.base = range.base;
+    patch.end = range.end;
+    patch.original_read = reinterpret_cast<ReadWrapperFn>(orig_receive);
+    patch.original_write = reinterpret_cast<WriteWrapperFn>(orig_send);
+    g_patches.push_back(patch);
+    LOGI("automatic SoC-ID hook installed (Linux TransportCom vtable): lib=%s receive=%p send=%p",
+         lib_name, orig_receive, orig_send);
+#endif
     g_hooksInstalled = true;
     return true;
 }
@@ -1097,6 +1382,9 @@ bool BromSocIdHook::install(const QString &out_cert_path,
 void BromSocIdHook::beginSession()
 {
     std::lock_guard<std::mutex> lock(g_mutex);
+#ifndef _WIN32
+    ensureLinuxTransportWorkaroundLocked();
+#endif
     g_autoArmed = false;
     g_preloader = false;
     g_protocolResolved = false;

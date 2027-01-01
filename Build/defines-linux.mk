@@ -1,5 +1,5 @@
 # tools
-QMAKE                         := /opt/Qt5.14.2/5.14.2/gcc_64/bin/qmake
+QMAKE                         := $(if $(wildcard /opt/Qt5.14.2/5.14.2/gcc_64/bin/qmake),/opt/Qt5.14.2/5.14.2/gcc_64/bin/qmake,$(shell command -v qmake || command -v qmake-qt5))
 RM                            := rm
 MKDIR                         := mkdir
 CDDIR                         := cd
@@ -25,7 +25,7 @@ SPFlashToolV6.Dependency.Files := \
  # Dependent directory
 SPFlashToolV6.Dependency.Dirs := \
  $(wildcard Libs/QtLinux/plugins) \
- Libs/QtLinux/lib
+ $(wildcard Libs/QtLinux/lib)
 
 SPFlashToolV6.Output.Files := *.xml *.xsd *.ini *.so *.bin *.sh *.qhc *.qch *.txt \
 	99-ttyacms.rules Release.json \
