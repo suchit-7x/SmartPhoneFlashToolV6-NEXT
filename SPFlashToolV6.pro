@@ -43,6 +43,9 @@ win32:LIBS += -L$$quote($$PWD/Libs) \
     -limageChecker \
     -lSLA_Challenge
 
+# GitHub release transport uses WinHTTP directly (see Utility/GitHubRelease.cpp).
+win32:LIBS += -lwinhttp -lshell32
+
 unix:LIBS += -L$$quote($$PWD/Libs) \
     -lflash.1.0.0 \
     -limagechecker.1.0.0 \
@@ -119,6 +122,7 @@ SOURCES += \
     Utility/PartitionInfo.cpp \
     Utility/Utils.cpp \
     Utility/version.cpp \
+    Utility/GitHubRelease.cpp \
     XML/CmdGenerator/BootToCmdXML.cpp \
     XML/CmdGenerator/BromReadRegCmdXML.cpp \
     XML/CmdGenerator/BromWriteRegCmdXML.cpp \
@@ -257,6 +261,7 @@ HEADERS += \
     UI/Src/WelcomeWidget.h \
     UI/Src/WriteMemoryWidget.h \
     Utility/FileUtils.h \
+    Utility/GitHubRelease.h \
     Utility/IniItem.h \
     Utility/LogFilesClean.h \
     Utility/LogInfoSetting.h \

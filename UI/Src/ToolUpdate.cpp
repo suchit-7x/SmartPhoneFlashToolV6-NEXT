@@ -10,7 +10,8 @@ ToolUpdateMgr::ToolUpdateMgr(MainWindow *parent):
     m_mainwindow(parent),
     m_async_updater(new AsyncUpdater(this)),
     m_check_update_dialog(nullptr),
-    m_update_dialog(nullptr)
+    m_update_dialog(nullptr),
+    m_silent_check_done(false)
 {
     connect(m_async_updater.data(), SIGNAL(signal_check_finish(bool)),
             this, SLOT(slot_check_finish(bool)));
@@ -27,9 +28,29 @@ ToolUpdateMgr::~ToolUpdateMgr()
 void ToolUpdateMgr::startUpdate(bool show_update_dialog)
 {
     if (show_update_dialog) {
+        // Explicit user request: clear any postponed version first.
+        AsyncUpdater::clearSkippedVersion();
         showUpdateDialog();
     } else {
         m_async_updater->CheckAsyncNewVersion();
+    }
+}
+
+void ToolUpdateMgr::startSilentCheck()
+{
+    if (m_silent_check_done) {
+        return;
+    }
+    m_silent_check_done = true;
+
+    m_async_updater->CheckAsyncNewVersion();
+}
+
+void ToolUpdateMgr::postponeCurrentVersion()
+{
+    const QString version = m_async_updater->GetVersionInfo();
+    if (!version.isEmpty()) {
+        AsyncUpdater::setSkippedVersion(version);
     }
 }
 
@@ -76,6 +97,30 @@ void ToolUpdateMgr::slot_update_failed(AsyncUpdater::UpdateFailReason failReason
         Utils::flashtool_message_box(nullptr, nullptr, WARNING_MSGBOX,
                               GET_TRANSLATE_STRING(IDS_STRING_UPDATE_TITLE),
                               GET_TRANSLATE_STRING(IDS_STRING_START_UPDATE_TOOL_FAILED),
+                              GET_TRANSLATE_STRING(IDS_STRING_OK));
+        break;
+    case AsyncUpdater::download_failed:
+        Utils::flashtool_message_box(nullptr, nullptr, WARNING_MSGBOX,
+                              GET_TRANSLATE_STRING(IDS_STRING_UPDATE_TITLE),
+                              tr("Downloading the update package failed.\n"
+                                 "Check your network connection and try again, or fetch the "
+                                 "release manually from the project page."),
+                              GET_TRANSLATE_STRING(IDS_STRING_OK));
+        break;
+    case AsyncUpdater::checksum_mismatch:
+        Utils::flashtool_message_box(nullptr, nullptr, WARNING_MSGBOX,
+                              GET_TRANSLATE_STRING(IDS_STRING_UPDATE_TITLE),
+                              tr("The downloaded update package failed its SHA-256 check and "
+                                 "was discarded.\nThe download may be corrupted or tampered "
+                                 "with. Nothing was changed."),
+                              GET_TRANSLATE_STRING(IDS_STRING_OK));
+        break;
+    case AsyncUpdater::extract_failed:
+        Utils::flashtool_message_box(nullptr, nullptr, WARNING_MSGBOX,
+                              GET_TRANSLATE_STRING(IDS_STRING_UPDATE_TITLE),
+                              tr("Extracting the update package failed.\n"
+                                 "Nothing was changed. Fetch the release manually from the "
+                                 "project page."),
                               GET_TRANSLATE_STRING(IDS_STRING_OK));
         break;
     }

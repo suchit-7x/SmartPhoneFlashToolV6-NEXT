@@ -743,12 +743,12 @@ void MainWindow::showEvent(QShowEvent *event)
 {
 #ifdef _WIN32
     if (!event->spontaneous()) {
-        if(!ToolInfo::IsCustomerVer())
-        {
-            if(OptionIniFileMgr::getInstance()->getUpdate()) {
-                if (m_tool_update) {
-                    m_tool_update->startUpdate(false);
-                }
+        if(OptionIniFileMgr::getInstance()->getUpdate()) {
+            if (m_tool_update) {
+                // Check GitHub Releases once per session, on launch only. The
+                // check never blocks the UI; a newer release raises the update
+                // prompt, otherwise nothing is shown.
+                m_tool_update->startSilentCheck();
             }
         }
     }
@@ -923,7 +923,9 @@ void MainWindow::setUIInitState()
     ui->pushButton_daFile->setVisible(false);
 
 #ifdef _WIN32
-    ui->action_SoftwareUpdate->setVisible(!ToolInfo::IsCustomerVer());
+    // Update checking is a maintained feature of this build, not a vendor-only
+    // extra, so the menu entry stays reachable.
+    ui->action_SoftwareUpdate->setVisible(true);
 #endif
 }
 
@@ -1680,6 +1682,8 @@ void MainWindow::on_action_SoftwareUpdate_triggered()
 {
 #ifdef Q_OS_WIN
     if (m_tool_update) {
+        // Manual entry point. Works even when the automatic check is disabled
+        // in the options, and clears any postponed release.
         m_tool_update->startUpdate(true);
     }
 #endif

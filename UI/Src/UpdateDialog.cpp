@@ -4,6 +4,7 @@
 #include <QThreadPool>
 #include "AsyncUpdater.h"
 #include "MainWindow.h"
+#include "ToolUpdate.h"
 #include "../../Host/Inc/RuntimeMemory.h"
 #include "DownloadWidget.h"
 #include "../../Utility/Utils.h"
@@ -33,7 +34,11 @@ UpdateDialog::~UpdateDialog()
 
 void UpdateDialog::on_pushButton_remind_clicked()
 {
-    //TODO: When to re update
+    // Remember this release so the launch-time check stops offering it. The
+    // menu entry "Software Update" clears the marker again.
+    if (m_mainwindow && m_mainwindow->toolUpdateMgr()) {
+        m_mainwindow->toolUpdateMgr()->postponeCurrentVersion();
+    }
 
     close();
 }

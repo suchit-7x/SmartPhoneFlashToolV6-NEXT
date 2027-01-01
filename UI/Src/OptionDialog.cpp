@@ -61,10 +61,9 @@ void OptionDialog::InitSettings()
     ui->checkBox_StorageLifeCycle->setCheckState(OptionIniFileMgr::getInstance()->getCheck_storage_life_cycle() ? Qt::Checked : Qt::Unchecked);
 
 #ifdef _WIN32
-    if (!ToolInfo::IsCustomerVer())
-    {
-        ui->checkBox_check_update->setCheckState(OptionIniFileMgr::getInstance()->getUpdate() ? Qt::Checked : Qt::Unchecked);
-    }
+    // The launch-time automatic check is part of this build, so the option is
+    // always offered regardless of the vendor/customer build flag.
+    ui->checkBox_check_update->setCheckState(OptionIniFileMgr::getInstance()->getUpdate() ? Qt::Checked : Qt::Unchecked);
 #endif
     LoadGeneralSettings();
 }
@@ -255,13 +254,11 @@ ChkSumLevels OptionDialog::getChkSumLevel() const
 
 void OptionDialog::InitUpdateOptions()
 {
-    bool bNeedRemove = true;
 #ifdef _WIN32
-    if (!ToolInfo::IsCustomerVer())
-    {
-        bNeedRemove = false;
-    }
-#endif
+    // Keep the Install/Update page visible: this build supports update checks.
+    return;
+#else
+    bool bNeedRemove = true;
     if (bNeedRemove)
     {
         QList<QTreeWidgetItem *> updateItems = ui->treeWidget->findItems("Install/Update", Qt::MatchFixedString | Qt::MatchCaseSensitive);
@@ -278,6 +275,7 @@ void OptionDialog::InitUpdateOptions()
             }
         }
     }
+#endif
 }
 
 void OptionDialog::on_groupBox_enable_tool_log_clicked(bool checked)

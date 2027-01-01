@@ -109,6 +109,16 @@ public:
     void updateFlashXMLFile(const QString &file_name);
     bool isUSBChksumEnabled() const;
 
+    ToolUpdateMgr *toolUpdateMgr() const
+    {
+#ifdef _WIN32
+        return m_tool_update;
+#else
+        return nullptr;
+#endif
+    }
+
+
 public:
     virtual bool nativeEventFilter(const QByteArray & eventType, void * message, long * result) override;
 

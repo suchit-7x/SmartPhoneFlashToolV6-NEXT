@@ -33,10 +33,20 @@ v6.2228 source). Built with MSVC 2022 Community x86 + Qt 5.14.2 `msvc2017`
 - Hook state is reset per connection (`beginSession()`); manual-cert sessions
   never inherit automatic gating.
 - MSVC 2022 build compatibility fix (`Logger.cpp` `operator== const`).
+- Update check on launch queries GitHub Releases
+  (`Mndvv/SmartPhoneFlashToolV6-NEXT`) over WinHTTP, ignores drafts and
+  pre-releases, compares release tags numerically (`QVersionNumber`-style
+  dotted compare), and prompts only for a newer tag.
+  `Install & Update` downloads the `.zip` asset, verifies the GitHub `sha256:`
+  digest, extracts with `tar.exe`, and applies via a generated `.cmd` applier
+  that waits for the running tool to exit, robocopies the staged package over
+  the install directory (preserving `option.ini`, `update.ini`, logs), and
+  restarts `SPFlashToolV6.exe`. `Remind Me Later` stores the skipped tag in
+  `option.ini`; the `Software Update` menu entry clears it.
 
 ### Release assets
 
-- `SP_Flash_Tool_V6_NEXT_2026-12-31.zip` — clean 26-file runtime package,
+- `SP_Flash_Tool_V6_NEXT_2026-12-31.zip` - clean 26-file runtime package,
   including the patched `SPFlashToolV6.exe`, stock runtime DLLs, public
   `tokpkg_sub7_final.bin`/`tokpkg_sub7_ver2.bin` templates, and
   `README-V6-NEXT.txt`. No personal certs.
@@ -45,3 +55,13 @@ v6.2228 source). Built with MSVC 2022 Community x86 + Qt 5.14.2 `msvc2017`
   - `SPFlashToolV6.exe` size: 3,452,416 bytes
   - `SPFlashToolV6.exe` SHA-256: `9f950b1ce62189815a87eff2b617dcec9d6dde8305b383567650ff4e96bfa79b`
   - MD5 is posted in the GitHub Release V1.0 notes and asset digest.
+
+### Updater rebuild (source only, release not republished)
+
+The V1.0 runtime package shipped with the SMB-share updater. The source tree now
+carries the GitHub Releases updater, verified to build with the same toolchain
+and to run correctly, but the published V1.0 asset zip is unchanged until the
+next publish:
+
+- `SPFlashToolV6.exe` size: 3,484,160 bytes
+- `SPFlashToolV6.exe` SHA-256: `715f761a7d8cad8a2fab0e13bbc5fe1a0671bb49befdee5cf10a645e5ab08177`

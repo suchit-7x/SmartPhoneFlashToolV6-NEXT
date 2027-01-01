@@ -38,6 +38,14 @@ with SoC ID and active boot slot, and protocol-based preloader detection.
 - Manual cert file or manual SoC ID override still works via Security Mode
   (`Ctrl+Alt+S`), hidden advanced SoC ID field (`Ctrl+Alt+V`), CLI, and XML;
   cert-file and manual overrides take precedence as documented in the patches.
+- Update check on launch: queries GitHub Releases for
+  `Mndvv/SmartPhoneFlashToolV6-NEXT`, ignores drafts and pre-releases, compares
+  the release tag numerically against the installed tag, and prompts only when a
+  newer release exists. `Install & Update` downloads the `.zip` asset over
+  WinHTTP, verifies its `sha256:` digest, extracts it, and replaces the install
+  in place (keeping `option.ini`/`update.ini`/logs), then restarts the tool.
+  `Remind Me Later` records the skipped tag in `option.ini`; the
+  `Software Update` menu entry clears it.
 
 ## Repository contents
 
@@ -47,11 +55,18 @@ with SoC ID and active boot slot, and protocol-based preloader detection.
 - `CHANGELOG.md`: V1.0 feature changelog.
 
 The proprietary runtime components (`flash.dll`, `imageChecker.dll`,
-`SLA_Challenge.dll`, `SP_V6_Updater.exe`, Qt runtime DLLs, and the public
-`tokpkg_sub7_*.bin` templates) and build tools are not committed in this source
-repository. The release zip attached to GitHub Releases contains the clean
-runtime package and is the ready-to-run artifact. No personal owner cert is
-included in the source repo or the release zip.
+`SLA_Challenge.dll`, Qt runtime DLLs, and the public `tokpkg_sub7_*.bin`
+templates) and build tools are not committed in this source repository. The
+release zip attached to GitHub Releases contains the clean runtime package and is
+the ready-to-run artifact. No personal owner cert is included in the source repo
+or the release zip.
+
+The bundled `SP_V6_Updater.exe` is not used by the update flow: its argument
+contract is undocumented, and its packaged Python runtime is unverified. The tool
+applies downloads itself (WinHTTP fetch, SHA-256 check, `tar.exe` extraction,
+then a generated `.cmd` applier that waits for exit and robocopies the staged
+package over the install directory). `SP_V6_Updater.exe` stays in the package
+only because the vendor runtime ships it; deleting it is safe.
 
 ## Build
 

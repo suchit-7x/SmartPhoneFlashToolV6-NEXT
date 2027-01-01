@@ -1,0 +1,1870 @@
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index fa226e8..cdc8163 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -33,10 +33,20 @@ v6.2228 source). Built with MSVC 2022 Community x86 + Qt 5.14.2 `msvc2017`
+ - Hook state is reset per connection (`beginSession()`); manual-cert sessions
+   never inherit automatic gating.
+ - MSVC 2022 build compatibility fix (`Logger.cpp` `operator== const`).
++- Update check on launch queries GitHub Releases
++  (`Mndvv/SmartPhoneFlashToolV6-NEXT`) over WinHTTP, ignores drafts and
++  pre-releases, compares release tags numerically (`QVersionNumber`-style
++  dotted compare), and prompts only for a newer tag.
++  `Install & Update` downloads the `.zip` asset, verifies the GitHub `sha256:`
++  digest, extracts with `tar.exe`, and applies via a generated `.cmd` applier
++  that waits for the running tool to exit, robocopies the staged package over
++  the install directory (preserving `option.ini`, `update.ini`, logs), and
++  restarts `SPFlashToolV6.exe`. `Remind Me Later` stores the skipped tag in
++  `option.ini`; the `Software Update` menu entry clears it.
+ 
+ ### Release assets
+ 
+-- `SP_Flash_Tool_V6_NEXT_2026-12-31.zip` — clean 26-file runtime package,
++- `SP_Flash_Tool_V6_NEXT_2026-12-31.zip` - clean 26-file runtime package,
+   including the patched `SPFlashToolV6.exe`, stock runtime DLLs, public
+   `tokpkg_sub7_final.bin`/`tokpkg_sub7_ver2.bin` templates, and
+   `README-V6-NEXT.txt`. No personal certs.
+@@ -45,3 +55,13 @@ v6.2228 source). Built with MSVC 2022 Community x86 + Qt 5.14.2 `msvc2017`
+   - `SPFlashToolV6.exe` size: 3,452,416 bytes
+   - `SPFlashToolV6.exe` SHA-256: `9f950b1ce62189815a87eff2b617dcec9d6dde8305b383567650ff4e96bfa79b`
+   - MD5 is posted in the GitHub Release V1.0 notes and asset digest.
++
++### Updater rebuild (source only, release not republished)
++
++The V1.0 runtime package shipped with the SMB-share updater. The source tree now
++carries the GitHub Releases updater, verified to build with the same toolchain
++and to run correctly, but the published V1.0 asset zip is unchanged until the
++next publish:
++
++- `SPFlashToolV6.exe` size: 3,484,160 bytes
++- `SPFlashToolV6.exe` SHA-256: `715f761a7d8cad8a2fab0e13bbc5fe1a0671bb49befdee5cf10a645e5ab08177`
+diff --git a/README.md b/README.md
+index 3c66c9f..31dd0aa 100644
+--- a/README.md
++++ b/README.md
+@@ -38,6 +38,14 @@ with SoC ID and active boot slot, and protocol-based preloader detection.
+ - Manual cert file or manual SoC ID override still works via Security Mode
+   (`Ctrl+Alt+S`), hidden advanced SoC ID field (`Ctrl+Alt+V`), CLI, and XML;
+   cert-file and manual overrides take precedence as documented in the patches.
++- Update check on launch: queries GitHub Releases for
++  `Mndvv/SmartPhoneFlashToolV6-NEXT`, ignores drafts and pre-releases, compares
++  the release tag numerically against the installed tag, and prompts only when a
++  newer release exists. `Install & Update` downloads the `.zip` asset over
++  WinHTTP, verifies its `sha256:` digest, extracts it, and replaces the install
++  in place (keeping `option.ini`/`update.ini`/logs), then restarts the tool.
++  `Remind Me Later` records the skipped tag in `option.ini`; the
++  `Software Update` menu entry clears it.
+ 
+ ## Repository contents
+ 
+@@ -47,11 +55,18 @@ with SoC ID and active boot slot, and protocol-based preloader detection.
+ - `CHANGELOG.md`: V1.0 feature changelog.
+ 
+ The proprietary runtime components (`flash.dll`, `imageChecker.dll`,
+-`SLA_Challenge.dll`, `SP_V6_Updater.exe`, Qt runtime DLLs, and the public
+-`tokpkg_sub7_*.bin` templates) and build tools are not committed in this source
+-repository. The release zip attached to GitHub Releases contains the clean
+-runtime package and is the ready-to-run artifact. No personal owner cert is
+-included in the source repo or the release zip.
++`SLA_Challenge.dll`, Qt runtime DLLs, and the public `tokpkg_sub7_*.bin`
++templates) and build tools are not committed in this source repository. The
++release zip attached to GitHub Releases contains the clean runtime package and is
++the ready-to-run artifact. No personal owner cert is included in the source repo
++or the release zip.
++
++The bundled `SP_V6_Updater.exe` is not used by the update flow: its argument
++contract is undocumented, and its packaged Python runtime is unverified. The tool
++applies downloads itself (WinHTTP fetch, SHA-256 check, `tar.exe` extraction,
++then a generated `.cmd` applier that waits for exit and robocopies the staged
++package over the install directory). `SP_V6_Updater.exe` stays in the package
++only because the vendor runtime ships it; deleting it is safe.
+ 
+ ## Build
+ 
+diff --git a/SPFlashToolV6.pro b/SPFlashToolV6.pro
+index e243271..01a4f9f 100644
+--- a/SPFlashToolV6.pro
++++ b/SPFlashToolV6.pro
+@@ -43,6 +43,9 @@ win32:LIBS += -L$$quote($$PWD/Libs) \
+     -limageChecker \
+     -lSLA_Challenge
+ 
++# GitHub release transport uses WinHTTP directly (see Utility/GitHubRelease.cpp).
++win32:LIBS += -lwinhttp -lshell32
++
+ unix:LIBS += -L$$quote($$PWD/Libs) \
+     -lflash.1.0.0 \
+     -limagechecker.1.0.0 \
+@@ -119,6 +122,7 @@ SOURCES += \
+     Utility/PartitionInfo.cpp \
+     Utility/Utils.cpp \
+     Utility/version.cpp \
++    Utility/GitHubRelease.cpp \
+     XML/CmdGenerator/BootToCmdXML.cpp \
+     XML/CmdGenerator/BromReadRegCmdXML.cpp \
+     XML/CmdGenerator/BromWriteRegCmdXML.cpp \
+@@ -257,6 +261,7 @@ HEADERS += \
+     UI/Src/WelcomeWidget.h \
+     UI/Src/WriteMemoryWidget.h \
+     Utility/FileUtils.h \
++    Utility/GitHubRelease.h \
+     Utility/IniItem.h \
+     Utility/LogFilesClean.h \
+     Utility/LogInfoSetting.h \
+diff --git a/UI/Forms/UpdateDialog.ui b/UI/Forms/UpdateDialog.ui
+index ce895db..2c527e2 100644
+--- a/UI/Forms/UpdateDialog.ui
++++ b/UI/Forms/UpdateDialog.ui
+@@ -32,7 +32,7 @@
+       <item row="0" column="0">
+        <widget class="QLabel" name="label">
+         <property name="text">
+-         <string>&lt;html&gt;&lt;head/&gt;&lt;body&gt;&lt;p&gt;A new version of Flash tool is availabel&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>
++         <string>&lt;html&gt;&lt;head/&gt;&lt;body&gt;&lt;p&gt;A newer release is available. Review the notes, then choose &amp;quot;Install &amp;amp; Update&amp;quot; to download and apply it, or &amp;quot;Remind Me Later&amp;quot; to skip this version.&lt;/p&gt;&lt;/body&gt;&lt;/html&gt;</string>
+         </property>
+        </widget>
+       </item>
+diff --git a/UI/Src/AsyncUpdater.cpp b/UI/Src/AsyncUpdater.cpp
+index 807518a..c300fa6 100644
+--- a/UI/Src/AsyncUpdater.cpp
++++ b/UI/Src/AsyncUpdater.cpp
+@@ -21,6 +21,10 @@
+ #include <QJsonDocument>
+ #include <QJsonArray>
+ #include <QJsonParseError>
++#include <QRegularExpression>
++#include <QTemporaryDir>
++#include <QStandardPaths>
++#include <QProcess>
+ 
+ #include "../../Utility/version.h"
+ #include "../../Utility/FileUtils.h"
+@@ -29,17 +33,48 @@
+ #include "../../Utility/IniItem.h"
+ #include "../../Logger/Log.h"
+ 
+-#define STR_RELEASE_FOLDER  "Windows"
+-#define Tool_Version_key            "Version"
+-#define New_Feature_key             "New-Features/Enhancements"
+-#define Bug_Fixed_Key               "Bug-Fixed"
+-#define Limitation_Key              "Limitations"
+-#define Limitation_Bringup_SubKey   "Bringup"
+-#define Limitation_Update_SubKey    "Update"
+-#define Support_Platform_Key        "Support-Platforms"
++#define SETTINGS_GROUP_UPDATER      "Updater"
++#define SETTINGS_KEY_SKIPPED_VER    "SkippedVersion"
++#define APPLY_MARKER_FILE           "apply.flag"
++#define APPLIER_EXE                 "SP_V6_Updater.exe"
++
++// Name used by the release workflow for the runtime package.
++#define RELEASE_ASSET_SUFFIX        "_NEXT_"
+ 
+ using namespace std::placeholders;
+ 
++namespace {
++
++QString sha256OfFile(const QString &path)
++{
++    return GitHubRelease::fileSha256(path);
++}
++
++QString humanSize(qint64 bytes)
++{
++    if (bytes <= 0) {
++        return QStringLiteral("unknown size");
++    }
++    if (bytes < 1024) {
++        return QStringLiteral("%1 B").arg(bytes);
++    }
++    if (bytes < 1024 * 1024) {
++        return QStringLiteral("%1 KiB").arg(bytes / 1024);
++    }
++    return QStringLiteral("%1 MiB").arg(bytes / (1024 * 1024));
++}
++
++QString ReadTextFile(const QString &path)
++{
++    QFile file(path);
++    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
++        return QString();
++    }
++    return QString::fromUtf8(file.readAll()).trimmed();
++}
++
++} // namespace
++
+ class CheckUpdateRunnable : public QRunnable
+ {
+ public:
+@@ -102,18 +137,35 @@ void AsyncUpdater::parserUpdateInfo()
+     item.SetSectionName(QStringLiteral("BRING UP"));
+     item.SetItemName(QStringLiteral("currentVersion"));
+     m_current_version = item.GetStringValue().toStdString();
++
++    // GitHub release configuration. Absent keys fall back to the compiled-in
++    // defaults, so an unmodified vendor update.ini still works.
++    QSettings settings(ABS_PATH_C("update.ini"), QSettings::IniFormat);
++    settings.beginGroup(QStringLiteral("GitHub"));
++    const QString repo = settings.value(QStringLiteral("repo")).toString().trimmed();
++    if (!repo.isEmpty()) {
++        GitHubRelease::setRepo(repo);
++    }
++    settings.endGroup();
+ }
+ 
+ AsyncUpdater::AsyncUpdater(QObject *parent):
+     QObject(parent),
+-    m_has_new_version(false)
++    m_has_new_version(false),
++    m_asset_size(0),
++    m_worker_thread(NULL)
+ {
+     parserUpdateInfo();
+ }
+ 
+ AsyncUpdater::~AsyncUpdater()
+ {
+-
++    if (m_worker_thread) {
++        m_worker_thread->quit();
++        m_worker_thread->wait(5000);
++        delete m_worker_thread;
++        m_worker_thread = NULL;
++    }
+ }
+ 
+ void AsyncUpdater::AsyncUpdateTool()
+@@ -124,19 +176,36 @@ void AsyncUpdater::AsyncUpdateTool()
+ 
+ void AsyncUpdater::UpdateTool()
+ {
+-    if (UpdateToolsPreCheck())
+-    {
+-        DoUpdateTool();
++    QString error;
++
++    if (!EnsurePackageDownloaded(&error)) {
++        LOGE("update package download failed: %s", qPrintable(error));
++        emit signal_update_failed(download_failed);
++        return;
+     }
+-    else {
+-        emit signal_update_failed(lack_of_update_files);
++
++    QString staging;
++    if (!ExtractPackage(&staging, &error)) {
++        LOGE("update package extraction failed: %s", qPrintable(error));
++        emit signal_update_failed(extract_failed);
++        return;
+     }
++
++    if (!LaunchApplier(staging, &error)) {
++        LOGE("update applier launch failed: %s", qPrintable(error));
++        emit signal_update_failed(start_update_exe_fail);
++        return;
++    }
++
++    emit signal_update_finish();
++
++    // The applier replaces this executable, so stop before it swaps files.
++    QApplication::exit(0);
+ }
+ 
+ void AsyncUpdater::CheckAsyncNewVersion()
+ {
+-    QRunnable *task = new CheckUpdateRunnable(this);
+-    future = QtConcurrent::run(task, &QRunnable::run);
++    future = QtConcurrent::run([this]() { this->CheckUpdate(); this->CheckFinish(); });
+ }
+ 
+ void AsyncUpdater::waitForFinished()
+@@ -146,54 +215,133 @@ void AsyncUpdater::waitForFinished()
+ 
+ void AsyncUpdater::CheckUpdate()
+ {
+-    std::vector<std::string> allVersions;
+-    GetAllVersions(allVersions);
+-    if(allVersions.empty())
+-        return;
++    m_has_new_version = false;
++
++    // Baseline is the release tag of the installed build, never the vendor
++    // tool version: release tags (V1.0, V1.1, ...) and tool versions
++    // (6.2228.00) live on different scales and must not be compared.
++    // Precedence: tag recorded by the applier, then update.ini.
++    QString current = installedTag();
++    if (current.isEmpty()) {
++        current = QString::fromStdString(m_current_version).trimmed();
++    }
+ 
+-    std::sort(allVersions.begin(), allVersions.end());
+-    std::string latestVer = allVersions.back();
++    if (current.isEmpty()) {
++        LOG("update check: no installed release tag recorded, skipping comparison");
++        return;
++    }
+ 
+-    bool bNeedUpdate = m_current_version.empty() ? latestVer.compare(ToolInfo::VersionNum()) > 0 : latestVer.compare(m_current_version) > 0;
+-    if(bNeedUpdate)
+-    {
+-        std::list<std::string> files;
+-
+-        std::string tool_zip_folder = m_release_folder + QDir::separator().toLatin1() + latestVer + QDir::separator().toLatin1() + STR_RELEASE_FOLDER;
+-        FileUtils::FindFile(tool_zip_folder, files, "", std::bind(&AsyncUpdater::IsUpdatePackage, this, _1, _2));
+-        if(!files.empty())
+-        {
+-            m_has_new_version = true;
+-            m_new_version = latestVer;
+-            m_new_version_folder = tool_zip_folder;
+-            m_new_version_package = m_new_version_folder + QDir::separator().toLatin1() + files.front();
+-
+-            ReadReleaseNotes(m_new_version_folder + QDir::separator().toLatin1() + m_release_note_file);
++    current = GitHubRelease::normalizeVersion(current);
++
++    GitHubRelease::Release rel;
++    QString error;
++    // Empty owner/repo means "use the configured repo" (update.ini [GitHub] repo,
++    // otherwise the compiled-in default).
++    if (!GitHubRelease::fetchLatest(QString(), &rel, &error)) {
++        if (error.isEmpty()) {
++            LOG("update check: no published release to compare against");
++        } else {
++            LOGE("update check failed: %s", qPrintable(error));
+         }
++        return;
++    }
++
++    const QString latest = GitHubRelease::normalizeVersion(rel.tag_name);
++    if (latest.isEmpty()) {
++        LOG("update check: release tag %s has no numeric version", qPrintable(rel.tag_name));
++        return;
++    }
++
++    LOG("update check: current=%s latest=%s (tag %s)",
++        qPrintable(current), qPrintable(latest), qPrintable(rel.tag_name));
++
++    if (!current.isEmpty() && GitHubRelease::compareVersions(latest, current) <= 0) {
++        return;
+     }
++
++    // Do not re-offer a version the user explicitly postponed.
++    const QString skipped = skippedVersion();
++    if (!skipped.isEmpty() && GitHubRelease::compareVersions(latest, skipped) <= 0) {
++        LOG("update check: %s already postponed by user", qPrintable(latest));
++        return;
++    }
++
++    m_release = rel;
++    m_new_version = latest;
++
++    if (!SelectAsset()) {
++        LOG("update check: release %s has no suitable package asset", qPrintable(rel.tag_name));
++        m_release = GitHubRelease::Release();
++        return;
++    }
++
++    ConstructReleaseNotesFromBody(rel.body);
++
++    m_has_new_version = true;
++}
++
++QString AsyncUpdater::installedTag()
++{
++    // The applier records the tag it installed next to the executable. Fall back
++    // to update.ini, then to the tag of the first published release so a fresh
++    // copy of the current build does not offer itself.
++    QString tag = ReadTextFile(QDir(QString::fromStdString(FileUtils::GetAppDirectory()))
++                               .filePath(QStringLiteral("installed_release.txt")));
++
++    if (tag.isEmpty()) {
++        tag = QSettings(ABS_PATH_C("update.ini"), QSettings::IniFormat)
++                .value(QStringLiteral("GitHub/installedRelease")).toString().trimmed();
++    }
++
++    if (tag.isEmpty()) {
++        tag = QStringLiteral("V1.0");
++    }
++
++    return tag;
++}
++
++void AsyncUpdater::setInstalledTag(const QString &tag)
++{
++    const QString path = QDir::fromNativeSeparators(
++                QString::fromStdString(FileUtils::GetAppDirectory()))
++            + QStringLiteral("/installed_release.txt");
++
++    QFile file(path);
++    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
++        LOG("update: cannot record installed release tag in %s", qPrintable(path));
++        return;
++    }
++    file.write(tag.toUtf8() + '\n');
++    file.close();
++
++    QSettings settings(ABS_PATH_C("update.ini"), QSettings::IniFormat);
++    settings.setValue(QStringLiteral("GitHub/installedRelease"), tag);
++    settings.sync();
+ }
+ 
+ void AsyncUpdater::ConstructReleaseNotes(const QJsonObject &jsonObject)
+ {
+-    QString tool_version = jsonObject[Tool_Version_key].toString();
++    // Legacy per-version Release.json layout, kept for the local-folder fallback
++    // and for callers that still hand a JSON object over.
++    QString tool_version = jsonObject[QStringLiteral("Version")].toString();
+     if(!tool_version.isEmpty()){
+         m_release_notes = QStringLiteral("Tool version: \n    ")  + tool_version + QStringLiteral("\n\n");
+     }
+ 
+-    QJsonArray new_featureList = jsonObject[New_Feature_key].toArray();
++    QJsonArray new_featureList = jsonObject[QStringLiteral("New-Features/Enhancements")].toArray();
+ 
+     if (new_featureList.count() > 0) {
+-        m_release_notes += New_Feature_key;
++        m_release_notes += QStringLiteral("New-Features/Enhancements");
+         m_release_notes += QStringLiteral("\n");
+         foreach(auto feature, new_featureList){
+             m_release_notes += QStringLiteral("   ") + feature.toString() + QStringLiteral("\n\n");
+         }
+     }
+ 
+-    QJsonArray bug_fixedList = jsonObject[Bug_Fixed_Key].toArray();
++    QJsonArray bug_fixedList = jsonObject[QStringLiteral("Bug-Fixed")].toArray();
+ 
+     if(bug_fixedList.count() > 0){
+-        m_release_notes += Bug_Fixed_Key;
++        m_release_notes += QStringLiteral("Bug-Fixed");
+         m_release_notes += QStringLiteral("\n");
+ 
+         foreach(auto bug, bug_fixedList){
+@@ -202,56 +350,360 @@ void AsyncUpdater::ConstructReleaseNotes(const QJsonObject &jsonObject)
+     }
+ }
+ 
+-bool AsyncUpdater::UpdateToolsPreCheck() const
++void AsyncUpdater::ConstructReleaseNotesFromBody(const QString &body)
+ {
+-    std::string tool_path = ABS_PATH("update.ini");
+-    if (!FileUtils::IsFileExist(tool_path))
+-    {
++    m_release_notes.clear();
++
++    m_release_notes += QStringLiteral("Version: ");
++    m_release_notes += m_release.tag_name;
++    m_release_notes += QStringLiteral("\n\n");
++
++    QString text = body;
++    text.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
++
++    if (!text.trimmed().isEmpty()) {
++        m_release_notes += text.trimmed();
++        m_release_notes += QStringLiteral("\n");
++    }
++
++    m_release_notes += QStringLiteral("\nPackage: ");
++    m_release_notes += m_asset_name;
++    m_release_notes += QStringLiteral(" (");
++    m_release_notes += humanSize(m_asset_size);
++    m_release_notes += QStringLiteral(")\n");
++
++    if (!m_asset_sha256.isEmpty()) {
++        m_release_notes += QStringLiteral("SHA-256: ");
++        m_release_notes += m_asset_sha256;
++        m_release_notes += QStringLiteral("\n");
++    }
++}
++
++bool AsyncUpdater::SelectAsset()
++{
++    m_asset_name.clear();
++    m_asset_url.clear();
++    m_asset_sha256.clear();
++    m_asset_size = 0;
++
++    if (m_release.assets.isEmpty()) {
+         return false;
+     }
+-    std::string updater_tool = ABS_PATH(m_updater_exe + ".exe");
+-    return FileUtils::IsFileExist(updater_tool);
++
++    // Preferred: the runtime package produced by the release workflow.
++    QList<GitHubRelease::Asset> candidates;
++    for (int i = 0; i < m_release.assets.size(); ++i) {
++        const GitHubRelease::Asset &asset = m_release.assets.at(i);
++        if (!asset.name.endsWith(QStringLiteral(".zip"), Qt::CaseInsensitive)) {
++            continue;
++        }
++        if (asset.name.contains(QStringLiteral("sha256"), Qt::CaseInsensitive)
++            || asset.name.contains(QStringLiteral("checksum"), Qt::CaseInsensitive)) {
++            continue;
++        }
++        candidates.append(asset);
++    }
++
++    if (candidates.isEmpty()) {
++        return false;
++    }
++
++    GitHubRelease::Asset chosen;
++    for (int i = 0; i < candidates.size(); ++i) {
++        if (candidates.at(i).name.contains(QStringLiteral(RELEASE_ASSET_SUFFIX), Qt::CaseInsensitive)) {
++            chosen = candidates.at(i);
++            break;
++        }
++    }
++
++    if (chosen.name.isEmpty()) {
++        chosen = candidates.first();
++    }
++
++    m_asset_name   = chosen.name;
++    m_asset_url    = chosen.download_url;
++    m_asset_sha256 = chosen.sha256;
++    m_asset_size   = chosen.size;
++
++    return !m_asset_url.isEmpty();
++}
++
++QString AsyncUpdater::skippedVersion()
++{
++    QSettings settings(ABS_PATH_C("option.ini"), QSettings::IniFormat);
++    settings.beginGroup(QStringLiteral(SETTINGS_GROUP_UPDATER));
++    const QString value = settings.value(QStringLiteral(SETTINGS_KEY_SKIPPED_VER)).toString();
++    settings.endGroup();
++    return value.trimmed();
+ }
+ 
+-void AsyncUpdater::DoUpdateTool()
++void AsyncUpdater::setSkippedVersion(const QString &version)
+ {
+-    std::string updater = ABS_PATH(m_updater_exe);
++    QSettings settings(ABS_PATH_C("option.ini"), QSettings::IniFormat);
++    settings.beginGroup(QStringLiteral(SETTINGS_GROUP_UPDATER));
++    settings.setValue(QStringLiteral(SETTINGS_KEY_SKIPPED_VER), version);
++    settings.endGroup();
++    settings.sync();
++}
+ 
+-    QString exePath = QString(updater.c_str());
++void AsyncUpdater::clearSkippedVersion()
++{
++    QSettings settings(ABS_PATH_C("option.ini"), QSettings::IniFormat);
++    settings.beginGroup(QStringLiteral(SETTINGS_GROUP_UPDATER));
++    settings.remove(QStringLiteral(SETTINGS_KEY_SKIPPED_VER));
++    settings.endGroup();
++    settings.sync();
++}
+ 
+-    QStringList parameter;
++bool AsyncUpdater::EnsurePackageDownloaded(QString *error_out)
++{
++    if (m_asset_url.isEmpty()) {
++        if (error_out) *error_out = QStringLiteral("no release asset selected");
++        return false;
++    }
+ 
+-    parameter << m_new_version_package.c_str();
++    const QString cache_dir = QDir::fromNativeSeparators(
++                QStandardPaths::writableLocation(QStandardPaths::AppDataLocation));
++    QDir().mkpath(cache_dir);
+ 
+-    bool bSuccess = false;
+-    // QSysInfo::WV_6_1 means WV_WINDOWS7, Operating system version 6.1, corresponds to Windows 7 and Windows Server 2008 R2.
+-    if (QSysInfo::windowsVersion() > QSysInfo::WV_6_1)
+-    {
+-        bSuccess = this->RunAsAdmin(exePath, parameter);
++    const QString target = QDir(cache_dir).filePath(m_asset_name);
++
++    // Reuse an already verified download.
++    if (FileUtils::IsFileExist(target.toStdString())) {
++        if (m_asset_sha256.isEmpty()) {
++            m_local_zip = target;
++            return true;
++        }
++        if (sha256OfFile(target).compare(m_asset_sha256, Qt::CaseInsensitive) == 0) {
++            LOG("update: reusing verified package %s", qPrintable(target));
++            m_local_zip = target;
++            return true;
++        }
++        LOG("update: cached package failed checksum, re-downloading");
++        QFile::remove(target);
+     }
+-    else
+-    {
+-        QProcess process;
+-        QObject::connect(&process, SIGNAL(error(QProcess::ProcessError)),
+-                         this, SLOT(processError(QProcess::ProcessError)));
+-        bSuccess = process.startDetached(exePath, parameter);
++
++    LOG("update: downloading %s -> %s", qPrintable(m_asset_url), qPrintable(target));
++
++    QString download_error;
++    if (!GitHubRelease::downloadToFile(m_asset_url, target, &download_error, 10 * 60 * 1000)) {
++        if (error_out) *error_out = download_error;
++        return false;
+     }
+ 
+-    if (bSuccess)
+-    {
+-        QApplication::exit(0);
++    if (!m_asset_sha256.isEmpty()) {
++        const QString actual = sha256OfFile(target);
++        if (actual.compare(m_asset_sha256, Qt::CaseInsensitive) != 0) {
++            QFile::remove(target);
++            if (error_out) {
++                *error_out = QStringLiteral("checksum mismatch: expected %1, got %2")
++                        .arg(m_asset_sha256, actual);
++            }
++            return false;
++        }
++        LOG("update: package checksum verified (%s)", qPrintable(m_asset_sha256));
++    } else {
++        LOG("update: release asset exposes no digest, skipping checksum verification");
+     }
+-    else
+-    {
+-        emit signal_update_failed(start_update_exe_fail);
++
++    m_local_zip = target;
++    return true;
++}
++
++bool AsyncUpdater::ExtractPackage(QString *staging_dir_out, QString *error_out)
++{
++    if (error_out) error_out->clear();
++
++    if (m_local_zip.isEmpty() || !FileUtils::IsFileExist(m_local_zip.toStdString())) {
++        if (error_out) *error_out = QStringLiteral("package %1 missing").arg(m_local_zip);
++        return false;
++    }
++
++    const QString staging = QDir(QDir::tempPath())
++            .filePath(QStringLiteral("spft6_update_staging_%1")
++                      .arg(QCoreApplication::applicationPid()));
++    QDir staging_dir(staging);
++    if (staging_dir.exists() && !staging_dir.removeRecursively()) {
++        if (error_out) *error_out = QStringLiteral("cannot clear %1").arg(staging);
++        return false;
++    }
++    if (!QDir().mkpath(staging)) {
++        if (error_out) *error_out = QStringLiteral("cannot create %1").arg(staging);
++        return false;
++    }
++
++    // tar.exe ships with Windows 10 1803 and later and handles zip archives.
++    const QString tar = QDir(QDir::fromNativeSeparators(
++                qEnvironmentVariable("SystemRoot", QStringLiteral("C:\\Windows"))))
++            .filePath(QStringLiteral("System32\\tar.exe"));
++
++    QStringList arguments;
++    arguments << QStringLiteral("-xf")
++              << QDir::toNativeSeparators(m_local_zip)
++              << QStringLiteral("-C")
++              << QDir::toNativeSeparators(staging);
++
++    QProcess process;
++    process.setProgram(tar);
++    process.setArguments(arguments);
++    process.setProcessChannelMode(QProcess::MergedChannels);
++    process.start();
++
++    if (!process.waitForStarted(15000)) {
++        if (error_out) *error_out = QStringLiteral("cannot start %1").arg(tar);
++        return false;
++    }
++
++    if (!process.waitForFinished(10 * 60 * 1000)) {
++        process.kill();
++        process.waitForFinished(5000);
++        if (error_out) *error_out = QStringLiteral("extraction timed out");
++        return false;
++    }
++
++    const QString output = QString::fromLocal8Bit(process.readAll()).trimmed();
++
++    if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
++        if (error_out) {
++            *error_out = QStringLiteral("%1 exited with %2: %3")
++                    .arg(tar).arg(process.exitCode()).arg(output);
++        }
++        return false;
++    }
++
++    // The archive must at least carry the tool executable.
++    const QString staged_exe = QDir(staging).filePath(QStringLiteral("SPFlashToolV6.exe"));
++    if (!FileUtils::IsFileExist(staged_exe.toStdString())) {
++        if (error_out) *error_out = QStringLiteral("package does not contain SPFlashToolV6.exe");
++        return false;
++    }
++
++    QFile marker(QDir(staging).filePath(QStringLiteral(APPLY_MARKER_FILE)));
++    if (marker.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
++        marker.write(QStringLiteral("%1\n").arg(m_release.tag_name).toUtf8());
++        marker.close();
+     }
++
++    // Record the release being installed so the next launch compares against
++    // the right baseline. robocopy copies it along with the package.
++    QFile installed(QDir(staging).filePath(QStringLiteral("installed_release.txt")));
++    if (installed.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
++        installed.write(m_release.tag_name.toUtf8() + '\n');
++        installed.close();
++    }
++
++    m_staging_dir = staging;
++    if (staging_dir_out) *staging_dir_out = staging;
++
++    return true;
++}
++
++bool AsyncUpdater::IsDirectoryWritable(const QString &dir)
++{
++    const QString probe = QDir(dir).filePath(
++                QStringLiteral(".spft6_write_test_%1").arg(QCoreApplication::applicationPid()));
++    QFile file(probe);
++    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
++        return false;
++    }
++    file.close();
++    file.remove();
++    return true;
++}
++
++bool AsyncUpdater::LaunchApplier(const QString &staging_dir, QString *error_out)
++{
++    if (error_out) error_out->clear();
++
++    const QString app_dir = QDir::fromNativeSeparators(
++                QString::fromStdString(FileUtils::GetAppDirectory()));
++
++    if (!IsDirectoryWritable(app_dir)) {
++        if (error_out) {
++            *error_out = QStringLiteral("%1 is not writable; install the tool in a "
++                                        "user-writable folder to use in-place updates")
++                    .arg(app_dir);
++        }
++        return false;
++    }
++
++    // The vendor applier (SP_V6_Updater.exe) is a bundled Python program whose
++    // argument contract is not documented, so the installer script below does
++    // the replace itself: wait for this process to exit, mirror the staged
++    // package over the install directory, restart the tool.
++    const QString script = QDir(QDir::tempPath())
++            .filePath(QStringLiteral("spft6_apply_%1.cmd")
++                      .arg(QCoreApplication::applicationPid()));
++
++    QFile file(script);
++    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
++        if (error_out) *error_out = QStringLiteral("cannot write %1").arg(script);
++        return false;
++    }
++
++    const QString staged = QDir::toNativeSeparators(staging_dir);
++    const QString target = QDir::toNativeSeparators(app_dir);
++    const QString exe_name = QStringLiteral("SPFlashToolV6.exe");
++
++    QString batch;
++    batch += QStringLiteral("@echo off\r\n");
++    batch += QStringLiteral("setlocal\r\n");
++    batch += QStringLiteral("set \"STAGED=%1\"\r\n").arg(staged);
++    batch += QStringLiteral("set \"TARGET=%1\"\r\n").arg(target);
++    batch += QStringLiteral("set \"PID_WAIT=%1\"\r\n")
++            .arg(QCoreApplication::applicationPid());
++
++    // Wait for the running tool to release its file handles.
++    batch += QStringLiteral(":wait_exit\r\n");
++    batch += QStringLiteral("tasklist /FI \"PID eq %PID_WAIT%\" 2>nul | "
++                            "find /I \"%PID_WAIT%\" >nul\r\n");
++    batch += QStringLiteral("if not errorlevel 1 (\r\n");
++    batch += QStringLiteral("  ping -n 2 127.0.0.1 >nul\r\n");
++    batch += QStringLiteral("  goto wait_exit\r\n");
++    batch += QStringLiteral(")\r\n");
++
++    // Mirror the package. Keep the user's own settings and logs.
++    batch += QStringLiteral("robocopy \"%STAGED%\" \"%TARGET%\" /E /R:2 /W:1 "
++                            "/XF option.ini update.ini *.log SP_FT_V6_Dump*\r\n");
++    batch += QStringLiteral("set RC=%ERRORLEVEL%\r\n");
++
++    batch += QStringLiteral("if %RC% GEQ 8 (\r\n");
++    batch += QStringLiteral("  echo Update failed, robocopy exit code %RC%.\r\n");
++    batch += QStringLiteral("  pause\r\n");
++    batch += QStringLiteral("  exit /b %RC%\r\n");
++    batch += QStringLiteral(")\r\n");
++
++    batch += QStringLiteral("start \"\" \"%TARGET%\\%1\"\r\n").arg(exe_name);
++    batch += QStringLiteral("del \"%~f0\"\r\n");
++    batch += QStringLiteral("exit /b 0\r\n");
++
++    file.write(batch.toLocal8Bit());
++    file.close();
++
++    const QString cmd_exe = QDir::fromNativeSeparators(
++                qEnvironmentVariable("SystemRoot", QStringLiteral("C:\\Windows")))
++            + QStringLiteral("/System32/cmd.exe");
++
++    // Detached so the applier survives this process exiting.
++    const bool started = QProcess::startDetached(cmd_exe,
++                            QStringList() << QStringLiteral("/c") << script);
++
++    if (!started) {
++        QFile::remove(script);
++        if (error_out) *error_out = QStringLiteral("cannot start %1").arg(cmd_exe);
++        return false;
++    }
++
++    LOG("update: staged %s -> %s, applier %s",
++        qPrintable(staging_dir), qPrintable(app_dir), qPrintable(script));
++
++    return true;
+ }
+ 
+ bool AsyncUpdater::RunAsAdmin(const QString &appName, const QStringList &paramterList) const
+ {
+     QString paramters_arg;
+-    for (int i = 0; i < paramterList.size(); ++i)
+-    {
++    for (int i = 0; i < paramterList.size(); ++i) {
+         paramters_arg += QString("\"%1\"").arg(paramterList[i]);
+         if (i != paramterList.size() - 1) {
+             paramters_arg += QStringLiteral(" ");
+@@ -293,16 +745,16 @@ void AsyncUpdater::ReadReleaseNotes(const std::string &path)
+ 
+     parseJsonFile(curr_releaseFilePath, currJsonObject);
+ 
+-    QJsonObject limitations = currJsonObject[Limitation_Key].toObject();
++    QJsonObject limitations = currJsonObject[QStringLiteral("Limitations")].toObject();
+ 
+-    QString bringup_chip = limitations[Limitation_Bringup_SubKey].toString();
++    QString bringup_chip = limitations[QStringLiteral("Bringup")].toString();
+ 
+-    QJsonArray platforms = jsonObject[Support_Platform_Key].toArray();
++    QJsonArray platforms = jsonObject[QStringLiteral("Support-Platforms")].toArray();
+ 
+     if(!bringup_chip.isEmpty() && !platforms.contains(bringup_chip))
+         m_has_new_version = false;
+ 
+-    bool tempVersion_update = limitations[Limitation_Update_SubKey].toBool();
++    bool tempVersion_update = limitations[QStringLiteral("Update")].toBool();
+     if(!tempVersion_update)
+         m_has_new_version = false;
+ }
+@@ -336,6 +788,7 @@ bool AsyncUpdater::parseJsonFile(const std::string &json_file, QJsonObject &json
+ 
+ void AsyncUpdater::GetAllVersions(std::vector<std::string> &versions)
+ {
++    // Legacy network-share layout, retained so a local mirror keeps working.
+     QDir dir(QString::fromStdString(m_release_folder));
+     if(!dir.exists())
+         return;
+diff --git a/UI/Src/AsyncUpdater.h b/UI/Src/AsyncUpdater.h
+index 6774698..e876459 100644
+--- a/UI/Src/AsyncUpdater.h
++++ b/UI/Src/AsyncUpdater.h
+@@ -9,6 +9,8 @@
+ #include <QFuture>
+ #include <QJsonObject>
+ 
++#include "../../Utility/GitHubRelease.h"
++
+ class AsyncUpdater : public QObject
+ {
+     Q_OBJECT
+@@ -18,7 +20,10 @@ public:
+     {
+         unknown_reason = 0,
+         lack_of_update_files,
+-        start_update_exe_fail
++        start_update_exe_fail,
++        download_failed,
++        checksum_mismatch,
++        extract_failed
+     } UpdateFailReason;
+ 
+ public:
+@@ -36,7 +41,16 @@ public:
+     void UpdateTool();
+ 
+     const QString &GetReleaseNotes() const { return m_release_notes;}
+-    const std::string &GetVersionInfo() const { return m_new_version;}
++    const QString &GetVersionInfo() const { return m_new_version;}
++
++    // Persisted "Remind me later" marker.
++    static QString skippedVersion();
++    static void setSkippedVersion(const QString &version);
++    static void clearSkippedVersion();
++
++    // Release tag of the currently installed files ("V1.0" when unset).
++    static QString installedTag();
++    static void setInstalledTag(const QString &tag);
+ 
+     void waitForFinished();
+ 
+@@ -51,6 +65,13 @@ private:
+     bool RunAsAdmin(const QString &appName, const QStringList &paramterList) const;
+     void parserUpdateInfo();
+ 
++    void ConstructReleaseNotesFromBody(const QString &body);
++    bool SelectAsset();
++    bool EnsurePackageDownloaded(QString *error_out);
++    bool ExtractPackage(QString *staging_dir_out, QString *error_out);
++    bool LaunchApplier(const QString &staging_dir, QString *error_out);
++    static bool IsDirectoryWritable(const QString &dir);
++
+ private:
+     // variables from update.ini file
+     std::string m_release_folder;
+@@ -60,17 +81,27 @@ private:
+     std::string m_tool_name;
+ 
+     bool m_has_new_version;
+-    std::string m_new_version;
+-    std::string m_new_version_folder;
+-    std::string m_new_version_package;
++    QString m_new_version;
+     QString m_release_notes;
+ 
++    // GitHub release state
++    GitHubRelease::Release m_release;
++    QString m_asset_name;
++    QString m_asset_url;
++    QString m_asset_sha256;
++    qint64  m_asset_size;
++    QString m_local_zip;
++    QString m_staging_dir;
++
+     QFuture<void> future;
++    QThread *m_worker_thread;
+ 
+ signals:
+     void signal_check_finish(bool bUpdate);
+     void signal_update_finish();
+     void signal_update_failed(AsyncUpdater::UpdateFailReason);
++
++public slots:
+ };
+ 
+ #endif // ASYNCUPDATER_H
+diff --git a/UI/Src/MainWindow.cpp b/UI/Src/MainWindow.cpp
+index bbc8c1f..5b42c81 100644
+--- a/UI/Src/MainWindow.cpp
++++ b/UI/Src/MainWindow.cpp
+@@ -743,12 +743,12 @@ void MainWindow::showEvent(QShowEvent *event)
+ {
+ #ifdef _WIN32
+     if (!event->spontaneous()) {
+-        if(!ToolInfo::IsCustomerVer())
+-        {
+-            if(OptionIniFileMgr::getInstance()->getUpdate()) {
+-                if (m_tool_update) {
+-                    m_tool_update->startUpdate(false);
+-                }
++        if(OptionIniFileMgr::getInstance()->getUpdate()) {
++            if (m_tool_update) {
++                // Check GitHub Releases once per session, on launch only. The
++                // check never blocks the UI; a newer release raises the update
++                // prompt, otherwise nothing is shown.
++                m_tool_update->startSilentCheck();
+             }
+         }
+     }
+@@ -923,7 +923,9 @@ void MainWindow::setUIInitState()
+     ui->pushButton_daFile->setVisible(false);
+ 
+ #ifdef _WIN32
+-    ui->action_SoftwareUpdate->setVisible(!ToolInfo::IsCustomerVer());
++    // Update checking is a maintained feature of this build, not a vendor-only
++    // extra, so the menu entry stays reachable.
++    ui->action_SoftwareUpdate->setVisible(true);
+ #endif
+ }
+ 
+@@ -1680,6 +1682,8 @@ void MainWindow::on_action_SoftwareUpdate_triggered()
+ {
+ #ifdef Q_OS_WIN
+     if (m_tool_update) {
++        // Manual entry point. Works even when the automatic check is disabled
++        // in the options, and clears any postponed release.
+         m_tool_update->startUpdate(true);
+     }
+ #endif
+diff --git a/UI/Src/MainWindow.h b/UI/Src/MainWindow.h
+index dcae302..c5a8d97 100644
+--- a/UI/Src/MainWindow.h
++++ b/UI/Src/MainWindow.h
+@@ -109,6 +109,16 @@ public:
+     void updateFlashXMLFile(const QString &file_name);
+     bool isUSBChksumEnabled() const;
+ 
++    ToolUpdateMgr *toolUpdateMgr() const
++    {
++#ifdef _WIN32
++        return m_tool_update;
++#else
++        return nullptr;
++#endif
++    }
++
++
+ public:
+     virtual bool nativeEventFilter(const QByteArray & eventType, void * message, long * result) override;
+ 
+diff --git a/UI/Src/OptionDialog.cpp b/UI/Src/OptionDialog.cpp
+index 633c48d..1c21c03 100644
+--- a/UI/Src/OptionDialog.cpp
++++ b/UI/Src/OptionDialog.cpp
+@@ -61,10 +61,9 @@ void OptionDialog::InitSettings()
+     ui->checkBox_StorageLifeCycle->setCheckState(OptionIniFileMgr::getInstance()->getCheck_storage_life_cycle() ? Qt::Checked : Qt::Unchecked);
+ 
+ #ifdef _WIN32
+-    if (!ToolInfo::IsCustomerVer())
+-    {
+-        ui->checkBox_check_update->setCheckState(OptionIniFileMgr::getInstance()->getUpdate() ? Qt::Checked : Qt::Unchecked);
+-    }
++    // The launch-time automatic check is part of this build, so the option is
++    // always offered regardless of the vendor/customer build flag.
++    ui->checkBox_check_update->setCheckState(OptionIniFileMgr::getInstance()->getUpdate() ? Qt::Checked : Qt::Unchecked);
+ #endif
+     LoadGeneralSettings();
+ }
+@@ -255,13 +254,11 @@ ChkSumLevels OptionDialog::getChkSumLevel() const
+ 
+ void OptionDialog::InitUpdateOptions()
+ {
+-    bool bNeedRemove = true;
+ #ifdef _WIN32
+-    if (!ToolInfo::IsCustomerVer())
+-    {
+-        bNeedRemove = false;
+-    }
+-#endif
++    // Keep the Install/Update page visible: this build supports update checks.
++    return;
++#else
++    bool bNeedRemove = true;
+     if (bNeedRemove)
+     {
+         QList<QTreeWidgetItem *> updateItems = ui->treeWidget->findItems("Install/Update", Qt::MatchFixedString | Qt::MatchCaseSensitive);
+@@ -278,6 +275,7 @@ void OptionDialog::InitUpdateOptions()
+             }
+         }
+     }
++#endif
+ }
+ 
+ void OptionDialog::on_groupBox_enable_tool_log_clicked(bool checked)
+diff --git a/UI/Src/ToolUpdate.cpp b/UI/Src/ToolUpdate.cpp
+index 1d6d5f9..4ff7b6d 100644
+--- a/UI/Src/ToolUpdate.cpp
++++ b/UI/Src/ToolUpdate.cpp
+@@ -10,7 +10,8 @@ ToolUpdateMgr::ToolUpdateMgr(MainWindow *parent):
+     m_mainwindow(parent),
+     m_async_updater(new AsyncUpdater(this)),
+     m_check_update_dialog(nullptr),
+-    m_update_dialog(nullptr)
++    m_update_dialog(nullptr),
++    m_silent_check_done(false)
+ {
+     connect(m_async_updater.data(), SIGNAL(signal_check_finish(bool)),
+             this, SLOT(slot_check_finish(bool)));
+@@ -27,12 +28,32 @@ ToolUpdateMgr::~ToolUpdateMgr()
+ void ToolUpdateMgr::startUpdate(bool show_update_dialog)
+ {
+     if (show_update_dialog) {
++        // Explicit user request: clear any postponed version first.
++        AsyncUpdater::clearSkippedVersion();
+         showUpdateDialog();
+     } else {
+         m_async_updater->CheckAsyncNewVersion();
+     }
+ }
+ 
++void ToolUpdateMgr::startSilentCheck()
++{
++    if (m_silent_check_done) {
++        return;
++    }
++    m_silent_check_done = true;
++
++    m_async_updater->CheckAsyncNewVersion();
++}
++
++void ToolUpdateMgr::postponeCurrentVersion()
++{
++    const QString version = m_async_updater->GetVersionInfo();
++    if (!version.isEmpty()) {
++        AsyncUpdater::setSkippedVersion(version);
++    }
++}
++
+ void ToolUpdateMgr::updateUI()
+ {
+     if (m_update_dialog) {
+@@ -78,6 +99,30 @@ void ToolUpdateMgr::slot_update_failed(AsyncUpdater::UpdateFailReason failReason
+                               GET_TRANSLATE_STRING(IDS_STRING_START_UPDATE_TOOL_FAILED),
+                               GET_TRANSLATE_STRING(IDS_STRING_OK));
+         break;
++    case AsyncUpdater::download_failed:
++        Utils::flashtool_message_box(nullptr, nullptr, WARNING_MSGBOX,
++                              GET_TRANSLATE_STRING(IDS_STRING_UPDATE_TITLE),
++                              tr("Downloading the update package failed.\n"
++                                 "Check your network connection and try again, or fetch the "
++                                 "release manually from the project page."),
++                              GET_TRANSLATE_STRING(IDS_STRING_OK));
++        break;
++    case AsyncUpdater::checksum_mismatch:
++        Utils::flashtool_message_box(nullptr, nullptr, WARNING_MSGBOX,
++                              GET_TRANSLATE_STRING(IDS_STRING_UPDATE_TITLE),
++                              tr("The downloaded update package failed its SHA-256 check and "
++                                 "was discarded.\nThe download may be corrupted or tampered "
++                                 "with. Nothing was changed."),
++                              GET_TRANSLATE_STRING(IDS_STRING_OK));
++        break;
++    case AsyncUpdater::extract_failed:
++        Utils::flashtool_message_box(nullptr, nullptr, WARNING_MSGBOX,
++                              GET_TRANSLATE_STRING(IDS_STRING_UPDATE_TITLE),
++                              tr("Extracting the update package failed.\n"
++                                 "Nothing was changed. Fetch the release manually from the "
++                                 "project page."),
++                              GET_TRANSLATE_STRING(IDS_STRING_OK));
++        break;
+     }
+ }
+ 
+diff --git a/UI/Src/ToolUpdate.h b/UI/Src/ToolUpdate.h
+index d78db51..6a1262c 100644
+--- a/UI/Src/ToolUpdate.h
++++ b/UI/Src/ToolUpdate.h
+@@ -18,8 +18,16 @@ public:
+     virtual ~ToolUpdateMgr();
+ 
+     void startUpdate(bool show_update_dialog);
++
++    // Launch-time check. Runs at most once per tool session and never shows the
++    // "checking" dialog; if a newer release exists the update prompt is shown.
++    void startSilentCheck();
++
+     void updateUI();
+ 
++    // Remember the release the user postponed so it is not offered again.
++    void postponeCurrentVersion();
++
+ private slots:
+     void slot_check_finish(bool hasUpdate);
+     void slot_update_failed(AsyncUpdater::UpdateFailReason failReason);
+@@ -33,6 +41,7 @@ private:
+     QSharedPointer<AsyncUpdater> m_async_updater;
+     QSharedPointer<CheckUpdateDialog> m_check_update_dialog;
+     QSharedPointer<UpdateDialog> m_update_dialog;
++    bool m_silent_check_done;
+ };
+ 
+ #endif // TOOLUPDATE_H
+diff --git a/UI/Src/UpdateDialog.cpp b/UI/Src/UpdateDialog.cpp
+index 6b049a2..b0ff869 100644
+--- a/UI/Src/UpdateDialog.cpp
++++ b/UI/Src/UpdateDialog.cpp
+@@ -4,6 +4,7 @@
+ #include <QThreadPool>
+ #include "AsyncUpdater.h"
+ #include "MainWindow.h"
++#include "ToolUpdate.h"
+ #include "../../Host/Inc/RuntimeMemory.h"
+ #include "DownloadWidget.h"
+ #include "../../Utility/Utils.h"
+@@ -33,7 +34,11 @@ UpdateDialog::~UpdateDialog()
+ 
+ void UpdateDialog::on_pushButton_remind_clicked()
+ {
+-    //TODO: When to re update
++    // Remember this release so the launch-time check stops offering it. The
++    // menu entry "Software Update" clears the marker again.
++    if (m_mainwindow && m_mainwindow->toolUpdateMgr()) {
++        m_mainwindow->toolUpdateMgr()->postponeCurrentVersion();
++    }
+ 
+     close();
+ }
+diff --git a/Utility/GitHubRelease.cpp b/Utility/GitHubRelease.cpp
+new file mode 100644
+index 0000000..cff707e
+--- /dev/null
++++ b/Utility/GitHubRelease.cpp
+@@ -0,0 +1,581 @@
++#include "GitHubRelease.h"
++
++#include <QFile>
++#include <QFileInfo>
++#include <QDir>
++#include <QJsonDocument>
++#include <QJsonObject>
++#include <QJsonArray>
++#include <QJsonValue>
++#include <QCryptographicHash>
++#include <QRegularExpression>
++#include <QStringList>
++
++#include "../Logger/Log.h"
++
++#ifdef _WIN32
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#include <winhttp.h>
++#include <vector>
++#endif
++
++namespace {
++
++const QString kDefaultRepo = QStringLiteral("Mndvv/SmartPhoneFlashToolV6-NEXT");
++QString g_repo = kDefaultRepo;
++
++const wchar_t kUserAgent[] = L"SPFlashToolV6-NEXT-Updater/1.0";
++
++#ifdef _WIN32
++
++std::wstring toWide(const QString &s)
++{
++    return s.toStdWString();
++}
++
++// Crack `https://host[:port]/path` into WinHTTP components.
++struct UrlParts
++{
++    bool secure;
++    std::wstring host;
++    INTERNET_PORT port;
++    std::wstring path;
++};
++
++bool parseUrl(const QString &url, UrlParts *parts, QString *error_out)
++{
++    if (!url.startsWith(QStringLiteral("https://"), Qt::CaseInsensitive)
++        && !url.startsWith(QStringLiteral("http://"), Qt::CaseInsensitive)) {
++        if (error_out) *error_out = QStringLiteral("unsupported URL scheme: %1").arg(url);
++        return false;
++    }
++
++    parts->secure = url.startsWith(QStringLiteral("https://"), Qt::CaseInsensitive);
++    const int scheme_len = parts->secure ? 8 : 7;
++
++    const QString rest = url.mid(scheme_len);
++    const int slash = rest.indexOf(QLatin1Char('/'));
++
++    QString host_port = (slash < 0) ? rest : rest.left(slash);
++    parts->path = toWide(slash < 0 ? QStringLiteral("/") : rest.mid(slash));
++
++    QString host = host_port;
++    parts->port = parts->secure ? INTERNET_DEFAULT_HTTPS_PORT : INTERNET_DEFAULT_HTTP_PORT;
++
++    const int colon = host_port.lastIndexOf(QLatin1Char(':'));
++    if (colon >= 0) {
++        bool ok = false;
++        const int parsed = host_port.mid(colon + 1).toInt(&ok);
++        if (!ok || parsed <= 0 || parsed > 65535) {
++            if (error_out) *error_out = QStringLiteral("bad port in URL: %1").arg(url);
++            return false;
++        }
++        parts->port = static_cast<INTERNET_PORT>(parsed);
++        host = host_port.left(colon);
++    }
++
++    if (host.isEmpty()) {
++        if (error_out) *error_out = QStringLiteral("missing host in URL: %1").arg(url);
++        return false;
++    }
++
++    parts->host = toWide(host);
++    return true;
++}
++
++class WinHttpHandle
++{
++public:
++    explicit WinHttpHandle(HINTERNET h = nullptr) : m_h(h) {}
++    ~WinHttpHandle() { if (m_h) WinHttpCloseHandle(m_h); }
++    HINTERNET get() const { return m_h; }
++    HINTERNET *addr() { return &m_h; }
++    void reset(HINTERNET h) { if (m_h) WinHttpCloseHandle(m_h); m_h = h; }
++private:
++    HINTERNET m_h;
++    WinHttpHandle(const WinHttpHandle &);
++    WinHttpHandle &operator=(const WinHttpHandle &);
++};
++
++QString lastErrorText(const char *where)
++{
++    return QStringLiteral("%1 failed, Win32 error %2").arg(QLatin1String(where)).arg(GetLastError());
++}
++
++#endif // _WIN32
++
++} // namespace
++
++GitHubRelease::GitHubRelease()
++{
++}
++
++GitHubRelease::~GitHubRelease()
++{
++}
++
++QString GitHubRelease::defaultRepo()
++{
++    return kDefaultRepo;
++}
++
++void GitHubRelease::setRepo(const QString &owner_repo)
++{
++    if (!owner_repo.trimmed().isEmpty()) {
++        g_repo = owner_repo.trimmed();
++    }
++}
++
++#ifdef _WIN32
++
++bool GitHubRelease::winHttpGet(const QString &url,
++                               QByteArray *body_out,
++                               QString *error_out,
++                               int timeout_ms)
++{
++    if (!body_out) {
++        if (error_out) *error_out = QStringLiteral("no output buffer");
++        return false;
++    }
++    body_out->clear();
++
++    UrlParts parts;
++    if (!parseUrl(url, &parts, error_out)) {
++        return false;
++    }
++
++    WinHttpHandle session(WinHttpOpen(kUserAgent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
++                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
++    if (!session.get()) {
++        if (error_out) *error_out = lastErrorText("WinHttpOpen");
++        return false;
++    }
++
++    const int t = (timeout_ms > 0) ? timeout_ms : 15000;
++    WinHttpSetTimeouts(session.get(), t, t, t, t);
++
++    WinHttpHandle connection(WinHttpConnect(session.get(), parts.host.c_str(), parts.port, 0));
++    if (!connection.get()) {
++        if (error_out) *error_out = lastErrorText("WinHttpConnect");
++        return false;
++    }
++
++    const DWORD flags = parts.secure ? WINHTTP_FLAG_SECURE : 0;
++    WinHttpHandle request(WinHttpOpenRequest(connection.get(), L"GET", parts.path.c_str(),
++                                             nullptr, WINHTTP_NO_REFERER,
++                                             WINHTTP_DEFAULT_ACCEPT_TYPES, flags));
++    if (!request.get()) {
++        if (error_out) *error_out = lastErrorText("WinHttpOpenRequest");
++        return false;
++    }
++
++    const wchar_t headers[] = L"Accept: application/vnd.github+json\r\n"
++                              L"X-GitHub-Api-Version: 2022-11-28\r\n"
++                              L"User-Agent: SPFlashToolV6-NEXT-Updater\r\n";
++
++    if (!WinHttpSendRequest(request.get(), headers, static_cast<DWORD>(-1L),
++                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
++        if (error_out) *error_out = lastErrorText("WinHttpSendRequest");
++        return false;
++    }
++
++    if (!WinHttpReceiveResponse(request.get(), nullptr)) {
++        if (error_out) *error_out = lastErrorText("WinHttpReceiveResponse");
++        return false;
++    }
++
++    DWORD status = 0;
++    DWORD status_size = sizeof(status);
++    if (!WinHttpQueryHeaders(request.get(),
++                             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
++                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size,
++                             WINHTTP_NO_HEADER_INDEX)) {
++        if (error_out) *error_out = lastErrorText("WinHttpQueryHeaders(status)");
++        return false;
++    }
++
++    if (status != 200) {
++        if (error_out) *error_out = QStringLiteral("HTTP %1 from %2").arg(status).arg(url);
++        return false;
++    }
++
++    for (;;) {
++        DWORD avail = 0;
++        if (!WinHttpQueryDataAvailable(request.get(), &avail)) {
++            if (error_out) *error_out = lastErrorText("WinHttpQueryDataAvailable");
++            return false;
++        }
++        if (avail == 0) {
++            break;
++        }
++
++        std::vector<char> chunk(avail);
++        DWORD read = 0;
++        if (!WinHttpReadData(request.get(), chunk.data(), avail, &read)) {
++            if (error_out) *error_out = lastErrorText("WinHttpReadData");
++            return false;
++        }
++        if (read == 0) {
++            break;
++        }
++        body_out->append(chunk.data(), static_cast<int>(read));
++
++        if (body_out->size() > 32 * 1024 * 1024) {
++            if (error_out) *error_out = QStringLiteral("response too large");
++            return false;
++        }
++    }
++
++    return true;
++}
++
++bool GitHubRelease::winHttpDownload(const QString &url,
++                                    const QString &local_path,
++                                    QString *error_out,
++                                    int timeout_ms)
++{
++    UrlParts parts;
++    if (!parseUrl(url, &parts, error_out)) {
++        return false;
++    }
++
++    WinHttpHandle session(WinHttpOpen(kUserAgent, WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
++                                      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0));
++    if (!session.get()) {
++        if (error_out) *error_out = lastErrorText("WinHttpOpen");
++        return false;
++    }
++
++    const int t = (timeout_ms > 0) ? timeout_ms : 120000;
++    WinHttpSetTimeouts(session.get(), t, t, t, t);
++
++    WinHttpHandle connection(WinHttpConnect(session.get(), parts.host.c_str(), parts.port, 0));
++    if (!connection.get()) {
++        if (error_out) *error_out = lastErrorText("WinHttpConnect");
++        return false;
++    }
++
++    const DWORD flags = parts.secure ? WINHTTP_FLAG_SECURE : 0;
++    WinHttpHandle request(WinHttpOpenRequest(connection.get(), L"GET", parts.path.c_str(),
++                                             nullptr, WINHTTP_NO_REFERER,
++                                             WINHTTP_DEFAULT_ACCEPT_TYPES, flags));
++    if (!request.get()) {
++        if (error_out) *error_out = lastErrorText("WinHttpOpenRequest");
++        return false;
++    }
++
++    // Redirects must stay enabled for GitHub release download URLs.
++    DWORD redirect_policy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
++    WinHttpSetOption(request.get(), WINHTTP_OPTION_REDIRECT_POLICY,
++                     &redirect_policy, sizeof(redirect_policy));
++
++    const wchar_t headers[] = L"User-Agent: SPFlashToolV6-NEXT-Updater\r\n";
++
++    if (!WinHttpSendRequest(request.get(), headers, static_cast<DWORD>(-1L),
++                            WINHTTP_NO_REQUEST_DATA, 0, 0, 0)) {
++        if (error_out) *error_out = lastErrorText("WinHttpSendRequest");
++        return false;
++    }
++
++    if (!WinHttpReceiveResponse(request.get(), nullptr)) {
++        if (error_out) *error_out = lastErrorText("WinHttpReceiveResponse");
++        return false;
++    }
++
++    DWORD status = 0;
++    DWORD status_size = sizeof(status);
++    if (!WinHttpQueryHeaders(request.get(),
++                             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
++                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size,
++                             WINHTTP_NO_HEADER_INDEX)) {
++        if (error_out) *error_out = lastErrorText("WinHttpQueryHeaders(status)");
++        return false;
++    }
++
++    if (status != 200) {
++        if (error_out) *error_out = QStringLiteral("HTTP %1 from %2").arg(status).arg(url);
++        return false;
++    }
++
++    const QFileInfo info(local_path);
++    if (!info.absoluteDir().exists() && !QDir().mkpath(info.absolutePath())) {
++        if (error_out) *error_out = QStringLiteral("cannot create %1").arg(info.absolutePath());
++        return false;
++    }
++
++    QFile file(local_path);
++    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
++        if (error_out) *error_out = QStringLiteral("cannot open %1 for writing").arg(local_path);
++        return false;
++    }
++
++    qint64 written = 0;
++    for (;;) {
++        DWORD avail = 0;
++        if (!WinHttpQueryDataAvailable(request.get(), &avail)) {
++            if (error_out) *error_out = lastErrorText("WinHttpQueryDataAvailable");
++            file.close();
++            file.remove();
++            return false;
++        }
++        if (avail == 0) {
++            break;
++        }
++
++        std::vector<char> chunk(avail);
++        DWORD read = 0;
++        if (!WinHttpReadData(request.get(), chunk.data(), avail, &read)) {
++            if (error_out) *error_out = lastErrorText("WinHttpReadData");
++            file.close();
++            file.remove();
++            return false;
++        }
++        if (read == 0) {
++            break;
++        }
++
++        if (file.write(chunk.data(), static_cast<qint64>(read)) != static_cast<qint64>(read)) {
++            if (error_out) *error_out = QStringLiteral("short write to %1").arg(local_path);
++            file.close();
++            file.remove();
++            return false;
++        }
++        written += read;
++    }
++
++    file.close();
++
++    if (written == 0) {
++        if (error_out) *error_out = QStringLiteral("empty download from %1").arg(url);
++        file.remove();
++        return false;
++    }
++
++    return true;
++}
++
++#else // !_WIN32
++
++bool GitHubRelease::winHttpGet(const QString &, QByteArray *, QString *error_out, int)
++{
++    if (error_out) *error_out = QStringLiteral("update checks are Windows-only");
++    return false;
++}
++
++bool GitHubRelease::winHttpDownload(const QString &, const QString &, QString *error_out, int)
++{
++    if (error_out) *error_out = QStringLiteral("update download is Windows-only");
++    return false;
++}
++
++#endif // _WIN32
++
++QList<GitHubRelease::Release> GitHubRelease::fetchReleases(const QString &owner_repo,
++                                                          QString *error_out,
++                                                          int timeout_ms)
++{
++    QList<Release> releases;
++
++    if (error_out) error_out->clear();
++
++    const QString repo = owner_repo.trimmed().isEmpty() ? g_repo : owner_repo.trimmed();
++    const QString url = QStringLiteral("https://api.github.com/repos/%1/releases?per_page=30").arg(repo);
++
++    QByteArray body;
++    if (!winHttpGet(url, &body, error_out, timeout_ms)) {
++        LOGE("GitHub release query failed: %s", error_out ? error_out->toStdString().c_str() : "");
++        return releases;
++    }
++
++    QJsonParseError parse_error;
++    const QJsonDocument doc = QJsonDocument::fromJson(body, &parse_error);
++    if (parse_error.error != QJsonParseError::NoError) {
++        if (error_out) *error_out = QStringLiteral("JSON: %1").arg(parse_error.errorString());
++        LOGE("GitHub release JSON error: %s", qPrintable(parse_error.errorString()));
++        return releases;
++    }
++
++    if (!doc.isArray()) {
++        if (error_out) *error_out = QStringLiteral("unexpected response from %1 (not a JSON array)").arg(url);
++        return releases;
++    }
++
++    const QJsonArray array = doc.array();
++    for (int i = 0; i < array.size(); ++i) {
++        const QJsonObject obj = array.at(i).toObject();
++
++        Release rel;
++        rel.tag_name   = obj.value(QStringLiteral("tag_name")).toString();
++        rel.name       = obj.value(QStringLiteral("name")).toString();
++        rel.html_url   = obj.value(QStringLiteral("html_url")).toString();
++        rel.body       = obj.value(QStringLiteral("body")).toString();
++        rel.prerelease = obj.value(QStringLiteral("prerelease")).toBool();
++        rel.draft      = obj.value(QStringLiteral("draft")).toBool();
++
++        if (rel.tag_name.isEmpty()) {
++            continue;
++        }
++
++        const QJsonArray assets = obj.value(QStringLiteral("assets")).toArray();
++        for (int j = 0; j < assets.size(); ++j) {
++            const QJsonObject a = assets.at(j).toObject();
++            Asset asset;
++            asset.name         = a.value(QStringLiteral("name")).toString();
++            asset.download_url = a.value(QStringLiteral("browser_download_url")).toString();
++            asset.size         = static_cast<qint64>(a.value(QStringLiteral("size")).toDouble());
++
++            // GitHub reports "sha256:<hex>". Older releases have no digest.
++            QString digest = a.value(QStringLiteral("digest")).toString();
++            if (digest.startsWith(QStringLiteral("sha256:"), Qt::CaseInsensitive)) {
++                asset.sha256 = digest.mid(7).toLower();
++            }
++
++            if (!asset.name.isEmpty() && !asset.download_url.isEmpty()) {
++                rel.assets.append(asset);
++            }
++        }
++
++        releases.append(rel);
++    }
++
++    return releases;
++}
++
++bool GitHubRelease::fetchLatest(const QString &owner_repo,
++                               Release *release_out,
++                               QString *error_out,
++                               int timeout_ms)
++{
++    if (!release_out) {
++        if (error_out) *error_out = QStringLiteral("no output release");
++        return false;
++    }
++
++    if (error_out) error_out->clear();
++
++    const QList<Release> releases = fetchReleases(owner_repo, error_out, timeout_ms);
++
++    Release best;
++    QString best_version;
++    bool have_best = false;
++
++    for (int i = 0; i < releases.size(); ++i) {
++        const Release &rel = releases.at(i);
++        if (!rel.isUsable()) {
++            // Draft and pre-release entries are never offered as updates.
++            continue;
++        }
++
++        const QString version = normalizeVersion(rel.tag_name);
++        if (version.isEmpty()) {
++            continue;
++        }
++
++        if (!have_best || compareVersions(version, best_version) > 0) {
++            best = rel;
++            best_version = version;
++            have_best = true;
++        }
++    }
++
++    if (!have_best) {
++        if (error_out && error_out->isEmpty()) {
++            error_out->clear();  // fetch worked, simply nothing to offer
++        }
++        return false;
++    }
++
++    *release_out = best;
++    return true;
++}
++
++QString GitHubRelease::normalizeVersion(const QString &raw)
++{
++    QString text = raw.trimmed();
++
++    if (text.startsWith(QLatin1Char('v')) || text.startsWith(QLatin1Char('V'))) {
++        text = text.mid(1);
++    }
++
++    static const QRegularExpression numeric_run(
++                QStringLiteral("^([0-9]+(?:\\.[0-9]+)*)"));
++
++    const QRegularExpressionMatch match = numeric_run.match(text);
++    if (!match.hasMatch()) {
++        return QString();
++    }
++
++    return match.captured(1);
++}
++
++int GitHubRelease::compareVersions(const QString &lhs, const QString &rhs)
++{
++    const QString left  = normalizeVersion(lhs);
++    const QString right = normalizeVersion(rhs);
++
++    if (left.isEmpty() && right.isEmpty()) return 0;
++    if (left.isEmpty()) return -1;
++    if (right.isEmpty()) return 1;
++
++    const QStringList a = left.split(QLatin1Char('.'));
++    const QStringList b = right.split(QLatin1Char('.'));
++
++    const int count = qMax(a.size(), b.size());
++    for (int i = 0; i < count; ++i) {
++        const QString as = (i < a.size()) ? a.at(i) : QStringLiteral("0");
++        const QString bs = (i < b.size()) ? b.at(i) : QStringLiteral("0");
++
++        bool ok_a = false;
++        bool ok_b = false;
++        const qulonglong an = as.toULongLong(&ok_a);
++        const qulonglong bn = bs.toULongLong(&ok_b);
++
++        if (ok_a && ok_b) {
++            if (an < bn) return -1;
++            if (an > bn) return 1;
++            continue;
++        }
++
++        const int cmp = as.compare(bs, Qt::CaseInsensitive);
++        if (cmp != 0) return cmp;
++    }
++
++    return 0;
++}
++
++GitHubRelease::Asset GitHubRelease::Release::assetBySuffix(const QString &suffix) const
++{
++    for (int i = 0; i < assets.size(); ++i) {
++        if (assets.at(i).name.endsWith(suffix, Qt::CaseInsensitive)) {
++            return assets.at(i);
++        }
++    }
++    return Asset();
++}
++
++bool GitHubRelease::downloadToFile(const QString &url,
++                                   const QString &local_path,
++                                   QString *error_out,
++                                   int timeout_ms)
++{
++    if (error_out) error_out->clear();
++    return winHttpDownload(url, local_path, error_out, timeout_ms);
++}
++
++QString GitHubRelease::fileSha256(const QString &local_path)
++{
++    QFile file(local_path);
++    if (!file.open(QIODevice::ReadOnly)) {
++        return QString();
++    }
++
++    QCryptographicHash hash(QCryptographicHash::Sha256);
++    if (!hash.addData(&file)) {
++        return QString();
++    }
++
++    return QString::fromLatin1(hash.result().toHex());
++}
+diff --git a/Utility/GitHubRelease.h b/Utility/GitHubRelease.h
+new file mode 100644
+index 0000000..657ee79
+--- /dev/null
++++ b/Utility/GitHubRelease.h
+@@ -0,0 +1,89 @@
++#ifndef GITHUBRELEASE_H
++#define GITHUBRELEASE_H
++
++#include <QString>
++#include <QByteArray>
++#include <QList>
++#include <QSharedPointer>
++#include <QtGlobal>
++
++// Minimal GitHub Releases client.
++//
++// Transport is WinHTTP so the tool does not depend on a Qt TLS backend. The
++// stock SP Flash Tool V6 runtime ships OpenSSL 1.0.2d (libeay32/ssleay32) while
++// Qt5Network 5.14.2 was built against OpenSSL 1.1.1 (libssl-1_1/libcrypto-1_1),
++// so QNetworkAccessManager cannot negotiate HTTPS in that deployment.
++class GitHubRelease
++{
++public:
++    struct Asset
++    {
++        QString name;
++        QString download_url;
++        qint64 size;
++        QString sha256;      // lowercase hex, empty when the API omits it
++    };
++
++    struct Release
++    {
++        QString tag_name;
++        QString name;
++        QString html_url;
++        QString body;
++        bool prerelease;
++        bool draft;
++        QList<Asset> assets;
++
++        bool isUsable() const { return !draft && !prerelease; }
++        Asset assetBySuffix(const QString &suffix) const;
++    };
++
++    GitHubRelease();
++    ~GitHubRelease();
++
++    // "owner/repo"
++    static QString defaultRepo();
++    static void setRepo(const QString &owner_repo);
++
++    // Newest non-draft, non-prerelease release. Empty list on any failure.
++    static QList<Release> fetchReleases(const QString &owner_repo,
++                                        QString *error_out = nullptr,
++                                        int timeout_ms = 15000);
++
++    // Highest usable release. `error_out` stays empty when the fetch worked but
++    // no usable release exists.
++    static bool fetchLatest(const QString &owner_repo,
++                            Release *release_out,
++                            QString *error_out = nullptr,
++                            int timeout_ms = 15000);
++
++    // Dotted-numeric comparison, tolerant of a leading 'v'/'V'. Non-numeric
++    // trailing components are ignored. Returns <0, 0 or >0.
++    static int compareVersions(const QString &lhs, const QString &rhs);
++
++    // Extract leading dotted numeric run, e.g. "V1.0" -> "1.0", "v2.3.4-beta"
++    // -> "2.3.4". Returns an empty string when no numeric component exists.
++    static QString normalizeVersion(const QString &raw);
++
++    // Download a URL to a local file. Returns false and fills `error_out` on
++    // failure. Partial files are removed.
++    static bool downloadToFile(const QString &url,
++                               const QString &local_path,
++                               QString *error_out = nullptr,
++                               int timeout_ms = 120000);
++
++    // SHA-256 of a local file, lowercase hex. Empty string on failure.
++    static QString fileSha256(const QString &local_path);
++
++private:
++    static bool winHttpGet(const QString &url,
++                           QByteArray *body_out,
++                           QString *error_out,
++                           int timeout_ms);
++    static bool winHttpDownload(const QString &url,
++                                const QString &local_path,
++                                QString *error_out,
++                                int timeout_ms);
++};
++
++#endif // GITHUBRELEASE_H
