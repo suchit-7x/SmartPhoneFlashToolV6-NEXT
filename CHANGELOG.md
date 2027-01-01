@@ -50,18 +50,14 @@ v6.2228 source). Built with MSVC 2022 Community x86 + Qt 5.14.2 `msvc2017`
   including the patched `SPFlashToolV6.exe`, stock runtime DLLs, public
   `tokpkg_sub7_final.bin`/`tokpkg_sub7_ver2.bin` templates, and
   `README-V6-NEXT.txt`. No personal certs.
-  - Size: 23,169,793 bytes
-  - SHA-256: `038693353c6a49e65a46fccbaef5246d3379bc4e860a4cca6a603686279bc72a`
-  - `SPFlashToolV6.exe` size: 3,452,416 bytes
-  - `SPFlashToolV6.exe` SHA-256: `9f950b1ce62189815a87eff2b617dcec9d6dde8305b383567650ff4e96bfa79b`
-  - MD5 is posted in the GitHub Release V1.0 notes and asset digest.
+  - Size: 22,856,009 bytes
+  - SHA-256: `2c54c814bb0dd08eeb92471e04482de5e324285948b125d4861416913adbbbca`
+  - MD5: `C464AB37903A3E688093854594CF4F0C`
+  - `SPFlashToolV6.exe` size: 3,484,160 bytes
+  - `SPFlashToolV6.exe` SHA-256: `715f761a7d8cad8a2fab0e13bbc5fe1a0671bb49befdee5cf10a645e5ab08177`
 
-### Updater rebuild (source only, release not republished)
-
-The V1.0 runtime package shipped with the SMB-share updater. The source tree now
-carries the GitHub Releases updater, verified to build with the same toolchain
-and to run correctly, but the published V1.0 asset zip is unchanged until the
-next publish:
-
-- `SPFlashToolV6.exe` size: 3,484,160 bytes
-- `SPFlashToolV6.exe` SHA-256: `715f761a7d8cad8a2fab0e13bbc5fe1a0671bb49befdee5cf10a645e5ab08177`
+The V1.0 asset was replaced in place (same tag, same asset name) on 2027-01-01
+after the updater rewrite below; the original zip
+(`038693353c6a49e65a46fccbaef5246d3379bc4e860a4cca6a603686279bc72a`, exe
+`9f950b1ce62189815a87eff2b617dcec9d6dde8305b383567650ff4e96bfa79b`) is
+superseded.
